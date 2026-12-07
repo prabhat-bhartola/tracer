@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tracer</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><svg class="brand-logo" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke-linecap="round" stroke-linejoin="round"><defs><linearGradient id="bow-g" gradientUnits="userSpaceOnUse" x1="2" y1="2" x2="22" y2="22"><stop offset="0" stop-color="#60a5fa"/><stop offset=".55" stop-color="#a78bfa"/><stop offset="1" stop-color="#f472b6"/></linearGradient></defs><path d="M14 2.5c6 3.2 6 15.8 0 19" stroke="url(#bow-g)" stroke-width="2"/><path d="M14 2.5 5.5 12 14 21.5" stroke="currentColor" stroke-opacity=".6" stroke-width="1"/><path d="M4 12h18" stroke="url(#bow-g)" stroke-width="1.6"/><path d="M19.2 9.4 22 12l-2.8 2.6" stroke="url(#bow-g)" stroke-width="1.6"/><path d="M4 12 2 10M4 12l-2 2M6.3 12l-2-2M6.3 12l-2 2" stroke="url(#bow-g)" stroke-width="1.2"/></svg> Tracer</div>
+    <nav class="views">
+      <button data-view="requests" class="active">Requests</button>
+      <button data-view="endpoints">Endpoints</button>
+    </nav>
+    <div class="filters">
+      <select id="app-select" title="Backend"></select>
+      <div class="msel" id="method-msel">
+        <button type="button" id="method-btn" title="HTTP methods" aria-haspopup="true" aria-expanded="false"><span id="method-label">All methods</span> <span class="caret">▾</span></button>
+        <div class="msel-pop hidden" id="method-pop" role="group" aria-label="HTTP methods">
+          <label><input type="checkbox" value="GET"> GET</label>
+          <label><input type="checkbox" value="POST"> POST</label>
+          <label><input type="checkbox" value="PUT"> PUT</label>
+          <label><input type="checkbox" value="PATCH"> PATCH</label>
+          <label><input type="checkbox" value="DELETE"> DELETE</label>
+          <button type="button" id="method-all" class="ghost">Show all</button>
+        </div>
+      </div>
+      <input id="search" type="search" placeholder="Filter by path, route or view…">
+    </div>
+    <div class="status">
+      <span id="live" class="live off" title="Collector connection"><i></i><span>connecting</span></span>
+      <button id="clear-btn" class="ghost" title="Delete all captured traces">Clear traces</button>
+    </div>
+  </header>
+
+  <main id="requests-view" class="split">
+    <section class="list-pane">
+      <div class="list-head">
+        <span id="list-count">0 requests</span>
+        <span id="route-filter" class="chip hidden"></span>
+        <button type="button" id="list-collapse" class="icon-btn list-toggle" title="Close the request list; reopen with » on the left edge" aria-label="Close the request list">✕</button>
+      </div>
+      <ul id="request-list" class="request-list"></ul>
+      <div class="list-grip" id="list-grip" role="separator" aria-orientation="vertical" tabindex="0"
+           title="Drag to resize · double-click to reset · ←/→ keys work too"><span></span></div>
+    </section>
+    <button type="button" id="list-expand" class="list-expand" title="Show the request list" aria-label="Show the request list">»</button>
+    <div class="detail-col">
+      <section id="detail" class="detail-pane"></section>
+      <button type="button" id="ask-tab" class="ask-tab hidden" title="Chat with Claude about this request">Claude</button>
+      <section id="ask" class="ask hidden" aria-label="Ask Claude about a line">
+        <div class="ask-grip" id="ask-grip" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize"></div>
+        <div class="ask-head">
+          <span class="ask-title"><span class="ask-logo" id="ask-logo"></span> Claude</span>
+          <span class="ask-tabs" role="tablist">
+            <button type="button" role="tab" class="ask-tabbtn" id="ask-tab-req" data-mode="req">Whole request</button>
+            <button type="button" role="tab" class="ask-tabbtn hidden" id="ask-tab-line" data-mode="line">This line</button>
+          </span>
+          <span class="ask-where mono" id="ask-where"></span>
+          <button type="button" id="ask-new" class="icon-btn hidden" title="Start a new conversation about this request (the current one stays saved)">New chat</button>
+          <button type="button" id="ask-close" class="icon-btn" title="Close (Esc)" aria-label="Close the chat">✕</button>
+        </div>
+        <div class="ask-body" id="ask-body"></div>
+        <div class="ask-parts hidden" id="ask-parts" role="group" aria-label="What to send to Claude"></div>
+        <form class="ask-form" id="ask-form">
+          <div class="ask-field">
+            <textarea id="ask-input" rows="1" placeholder="Ask about this line…"></textarea>
+            <button type="submit" class="primary" id="ask-send" title="Send (Ctrl+Enter)">Ask</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <main id="endpoints-view" class="hidden">
+    <div class="endpoints-wrap">
+      <table class="endpoints">
+        <thead>
+          <tr>
+            <th data-sort="method">Method</th>
+            <th data-sort="route">Route</th>
+            <th data-sort="view">View</th>
+            <th data-sort="hits" class="num">Calls</th>
+            <th data-sort="avg_ms" class="num">Avg time</th>
+            <th data-sort="max_ms" class="num">Max time</th>
+            <th data-sort="avg_queries" class="num">Avg SQL</th>
+            <th data-sort="max_queries" class="num">Max SQL</th>
+            <th data-sort="errors" class="num">Errors</th>
+            <th data-sort="last_ts">Last seen</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="endpoint-rows"></tbody>
+      </table>
+    </div>
+  </main>
+
+  <aside id="side" class="side hidden" aria-label="Source file">
+    <div class="side-grip" id="side-grip" role="separator" aria-orientation="vertical" tabindex="0"
+         title="Drag to resize · double-click to reset · ←/→ keys work too"><span></span></div>
+    <div class="side-head">
+      <button type="button" id="side-tree-toggle" class="icon-btn" title="Files: show or hide the file explorer" aria-label="Files" aria-pressed="true"></button>
+      <span class="side-file mono" id="side-file"></span>
+      <span class="side-step" id="side-step"></span>
+      <span class="side-actions">
+        <button type="button" id="side-prev" class="icon-btn" title="Previous step: the line that ran before the current one" aria-label="Previous step" disabled></button>
+        <button type="button" id="side-next" class="icon-btn" title="Next step: the line that ran after the current one" aria-label="Next step" disabled></button>
+        <button type="button" id="side-out" class="icon-btn" title="Step out: back to the line that called this function" aria-label="Step out" disabled></button>
+        <button type="button" id="side-vals-toggle" class="icon-btn" title="Values: show or hide the values column (click an underlined name in the code to see its values)" aria-label="Values" aria-pressed="false"></button>
+        <button type="button" id="side-vsc" class="icon-btn" title="Open this file in VS Code" aria-label="Open in VS Code"></button>
+        <button type="button" id="side-max" class="icon-btn" title="Full width" aria-label="Full width"></button>
+        <button type="button" id="side-close" class="icon-btn" title="Collapse (Esc); reopen with the Code tab on the right edge" aria-label="Collapse the code panel"></button>
+      </span>
+    </div>
+    <div class="side-note" id="side-note"></div>
+    <div class="side-main">
+      <nav class="side-tree" id="side-tree" aria-label="Project files"></nav>
+      <div class="tree-grip" id="tree-grip" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize the file explorer"></div>
+      <div class="side-code">
+        <div class="side-body" id="side-body"></div>
+        <div class="match-rail hidden" id="match-rail" aria-hidden="true"></div>
+      </div>
+      <div class="vals-grip" id="vals-grip" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize the values column"></div>
+      <section class="side-vals" id="side-vals" aria-label="Variable values"></section>
+    </div>
+  </aside>
+  <button type="button" id="side-tab" class="side-tab hidden" title="Show the code panel">Code</button>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <template id="empty-template">
+    <div class="empty">
+      <h2>No API calls captured yet</h2>
+      <p>Start your backend through the tracer, then use the frontend as usual. Every API call shows up here live.</p>
+      <pre><code>cd ../bajrang
+../endpoint-tracer/bin/tracer run -- venv/bin/python manage.py runserver</code></pre>
+      <p class="muted">Static files, <code>/metrics</code> and <code>/media/</code> are skipped. Set <code>TRACER_EXCLUDE</code> to change that.</p>
+    </div>
+  </template>
+
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

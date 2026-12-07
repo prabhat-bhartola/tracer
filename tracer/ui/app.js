@@ -1,0 +1,2694 @@
+/* Endpoint Tracer UI: plain JS, no build step. */
+(() => {
+  "use strict";
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const state = {
+    view: "requests",
+    app: "",
+    methods: new Set(),
+    q: "",
+    route: null,
+    requests: [],
+    selected: null,
+    detail: null,
+    tab: "overview",
+    tablesCache: {},
+    endpoints: [],
+    sort: { key: "last_ts", dir: -1 },
+    flow: { depth: 6, tables: true, zoom: 1 },
+    sqlFilter: { text: "", op: "", slowOnly: false, dupOnly: false, sort: "order" },
+    open: new Set(),
+    ai: {},
+    apiSum: {},
+    tableSum: {},
+    walk: {},
+    asks: {},
+    chats: {},
+    walkFold: {},
+    runAll: {},
+  };
+
+  // ------------------------------------------------------------------ utils
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtMs = (ms) => ms == null ? "?" : ms < 1 ? ms.toFixed(2) + " ms" : ms < 1000 ? ms.toFixed(1) + " ms" : (ms / 1000).toFixed(2) + " s";
+  const ago = (ts) => {
+    const s = Math.max(0, Date.now() / 1000 - ts);
+    if (s < 60) return Math.floor(s) + "s ago";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return new Date(ts * 1000).toLocaleDateString();
+  };
+  const statusClass = (s) => "s" + String(s || 5)[0];
+  const qcClass = (n) => n >= 50 ? "bad" : n >= 20 ? "warn" : "";
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    if (!(res.headers.get("Content-Type") || "").includes("json")) {
+      throw new Error("The collector didn't understand this request. It's probably older than this page: restart it with bin/tracer serve.");
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || res.statusText);
+    return body;
+  }
+  const qs = (obj) => new URLSearchParams(Object.entries(obj).filter(([, v]) => v !== "" && v != null)).toString();
+
+  // Light Markdown in AI-written text: `code`, **bold**, *italics*. Everything is escaped first.
+  function md(s) {
+    // Code spans become placeholders first, so **`name`** (bold code) works and code is never re-styled.
+    const codes = [];
+    return esc(s)
+      .replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; })
+      .replace(/\*\*(?!\s)([^*]+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*\w])\*(?![\s*])([^*]+?)\*(?!\w)/g, "$1<em>$2</em>")
+      .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+  }
+  const plainMd = (s) => String(s ?? "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/(^|[^*\w])\*([^*]+)\*/g, "$1$2").replace(/`([^`]+)`/g, "$1");
+
+  // ------------------------------------------------------------------ file links (VS Code + side panel)
+  const ICON_VSC = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M11.6 1.1 6.3 6 3.2 3.6 1.9 4.2v7.6l1.3.6 3.1-2.4 5.3 4.9 2.6-1.2V2.3zM3.2 10V6l2 2zm8.3.9L8.2 8l3.3-2.9z"/></svg>';
+  const ICON_PEEK = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M9.5 2.5v11" stroke="currentColor" stroke-width="1.3"/><path d="M11 5.5h2M11 8h2M11 10.5h2" stroke="currentColor" stroke-width="1.1"/></svg>';
+  const svg = (body, extra = "") => `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"${extra}>${body}</svg>`;
+  const ICONS = {
+    files: svg('<path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h5.6c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/>'),
+    prev: svg('<path d="M10 3.5 5.5 8l4.5 4.5"/>'),
+    next: svg('<path d="M6 3.5 10.5 8 6 12.5"/>'),
+    out: svg('<path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7M3 14h10"/>'),
+    values: svg('<path d="M6 2.5c-1.6 0-2 .7-2 2v1.6c0 .9-.6 1.4-1.5 1.9.9.5 1.5 1 1.5 1.9v1.6c0 1.3.4 2 2 2M10 2.5c1.6 0 2 .7 2 2v1.6c0 .9.6 1.4 1.5 1.9-.9.5-1.5 1-1.5 1.9v1.6c0 1.3-.4 2-2 2"/>'),
+    square: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/>'),
+    restore: svg('<rect x="2.5" y="5" width="8.5" height="8.5" rx="1.2"/><path d="M5 5V3.7c0-.7.5-1.2 1.2-1.2h6.1c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H11"/>'),
+    close: svg('<path d="M4 4l8 8M12 4l-8 8"/>'),
+    eye: svg('<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
+  };
+  const isProjectFile = (f) => !!f && !f.startsWith("/") && !f.startsWith("<");
+  function refIcons(file, line) {
+    if (!isProjectFile(file)) return "";
+    const a = `data-file="${esc(file)}" data-line="${+line || 1}"`;
+    return `<span class="fref"><button type="button" class="fref-btn" data-vsc ${a} title="Open in VS Code (${esc(file)}:${+line || 1})" aria-label="Open in VS Code">${ICON_VSC}</button><button type="button" class="fref-btn" data-peek ${a} title="Show the file in a side panel" aria-label="Show the file in a side panel">${ICON_PEEK}</button></span>`;
+  }
+
+  let toastTimer;
+  function toast(msg, bad) {
+    const t = $("#toast");
+    t.textContent = msg;
+    t.className = "toast show" + (bad ? " bad" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (t.className = "toast"), bad ? 6000 : 1800);
+  }
+
+  async function openInVSCode(reqId, file, line) {
+    try {
+      await api(`/api/requests/${reqId}/open`, { method: "POST", headers: { "Content-Type": "application/json", "X-Tracer": "1" }, body: JSON.stringify({ file, line }) });
+      toast(`Opening ${file}:${line} in VS Code`);
+    } catch (e) { toast(e.message, true); }
+  }
+
+  // Capture phase: icon clicks never also toggle the row, open a query, or start a flowchart drag.
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-vsc],[data-peek]");
+    if (!b || !state.detail) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const file = b.dataset.file, line = +b.dataset.line || 1;
+    if (b.hasAttribute("data-vsc")) openInVSCode(state.detail.id, file, line);
+    else { const keep = anchorRow(b); openSide(state.detail.id, file, line); keep(); }
+  }, true);
+
+  // Opening the code panel narrows the details, so text rewraps and the clicked line moves.
+  // Keep that line at the same height on screen while the layout settles, and flash it once.
+  function anchorRow(el) {
+    const pane = el.closest(".detail-pane");
+    if (!pane) return () => {};
+    const row = el.closest(".walk-item, .walk-head, li, tr, .card, p") || el;
+    const top0 = row.getBoundingClientRect().top;
+    return () => {
+      const until = performance.now() + 600;
+      const fix = () => {
+        const diff = row.getBoundingClientRect().top - top0;
+        if (Math.abs(diff) > 0.5) pane.scrollTop += diff;
+        if (performance.now() < until && row.isConnected) requestAnimationFrame(fix);
+      };
+      fix();
+      row.classList.remove("peek-flash");
+      void row.offsetWidth;
+      row.classList.add("peek-flash");
+      setTimeout(() => row.classList.remove("peek-flash"), 1600);
+    };
+  }
+
+  // ------------------------------------------------------------------ side panel (source viewer)
+  const side = { reqId: null, file: null, part: null, line: 1, cache: {}, trace: null, seq: null, node: null, history: [] };
+  const SIDE_DEFAULT = () => Math.round(Math.min(760, Math.max(380, innerWidth * 0.42)));
+  const GAP = 6;  // space between the rounded panels
+  const sideMax = () => innerWidth - 2 * GAP;
+  const clampSide = (w) => Math.round(Math.max(320, Math.min(sideMax(), w)));
+  function setSideWidth(w, save = true) {
+    w = clampSide(w);
+    document.body.style.setProperty("--side-w", w + "px");
+    if (save) localStorage.setItem("tracer.sideW", String(w));
+  }
+
+  // Everything the side panel needs to step through a request, built once per trace from its call tree:
+  // steps[n] = {node, line} for sequence number n, which lines of each file ran (and in which steps),
+  // and which project calls were made from each line.
+  function traceIndex(d) {
+    if (!d) return null;
+    if (d._idx) return d._idx;
+    const parents = new Map(), steps = [], fileSeq = new Map(), callsFrom = new Map();
+    (function walk(n, parent) {
+      for (const c of n.children || []) {
+        parents.set(c.id, parent);
+        for (const [line, sq] of c.seq || []) {
+          steps[sq] = { node: c, line };
+          let m = fileSeq.get(c.file);
+          if (!m) fileSeq.set(c.file, (m = new Map()));
+          if (!m.has(line)) m.set(line, []);
+          m.get(line).push(sq);
+        }
+        if (parent && c.call_line != null) {
+          let m = callsFrom.get(parent.file);
+          if (!m) callsFrom.set(parent.file, (m = new Map()));
+          if (!m.has(c.call_line)) m.set(c.call_line, []);
+          m.get(c.call_line).push(c);
+        }
+        walk(c, c);
+      }
+    })(d.calls || { children: [] }, null);
+    for (const m of fileSeq.values()) for (const list of m.values()) list.sort((a, b) => a - b);
+    return (d._idx = { parents, steps, fileSeq, callsFrom, total: steps.length ? steps.length - 1 : 0 });
+  }
+
+  // Names in the calling line that refer to a call: "get" for OnboardingSubscription.get, and the class
+  // name for a constructor (Foo.__init__ is called as Foo(...)).
+  function callNames(c) {
+    const parts = String(c.fn).split(".");
+    const last = parts[parts.length - 1];
+    if (last.startsWith("<")) return [];
+    if (last === "__init__" || last === "__new__") return parts.length > 1 ? [parts[parts.length - 2]] : [];
+    if (last.startsWith("__") && last.endsWith("__")) return [];
+    return [last];
+  }
+
+  // Open a file in the side panel. opts.nav: moving inside the panel (keeps step and history);
+  // opts.seq: the step to mark; opts.node: the call the step belongs to.
+  async function openSide(reqId, file, line, opts = {}) {
+    if (!opts.nav) {
+      side.trace = state.detail && state.detail.id === reqId ? state.detail : side.trace;
+      side.history = [];
+      side.seq = null;
+      side.node = null;
+    }
+    if ("seq" in opts) side.seq = opts.seq;
+    if ("node" in opts) side.node = opts.node;
+    if (side.part) { side.part = null; $("#side").classList.remove("showing-part"); $("#side-vsc").disabled = false; if (ask.mode === "req") renderParts(state.chats[ask.reqId]); }
+    Object.assign(side, { reqId, file, line });
+    if (side.valsOpen && side.vals && side.vals.reqId !== reqId) { side.vals = null; renderVals(); }
+    showSide();
+    revealInTree(file);
+    $("#side-file").textContent = `${file}:${line}`;
+    $("#side-file").title = file;
+    const body = $("#side-body");
+    const key = reqId + "|" + file;
+    if (!side.cache[key]) {
+      $("#side-note").textContent = "";
+      body.innerHTML = '<div class="spinner" style="padding:16px">Loading…</div>';
+      try { side.cache[key] = await api(`/api/requests/${reqId}/source?` + qs({ file })); }
+      catch (e) { body.innerHTML = `<div class="error-box" style="margin:12px">${esc(e.message)}</div>`; delete body.dataset.key; return; }
+      if (side.file !== file || side.reqId !== reqId) return;
+    }
+    if (body.dataset.key !== key) renderSideFile(key);
+    markSide();
+    requestAnimationFrame(() => { const el = document.getElementById("src-" + (side.seq ? stepLine() : line)); if (el) el.scrollIntoView({ block: "center" }); });
+  }
+
+  const sideIdx = () => (side.trace && side.trace.id === side.reqId ? traceIndex(side.trace) : null);
+  const stepLine = () => { const st = sideIdx()?.steps[side.seq]; return st ? st.line : side.line; };
+
+  function renderSideFile(key) {
+    const src = side.cache[key], file = side.file, idx = sideIdx();
+    const seqs = idx && idx.fileSeq.get(file);
+    const ran = seqs ? Object.fromEntries([...seqs].map(([l, list]) => [l, list.length])) : (src.ran || {});
+    const calls = (idx && idx.callsFrom.get(file)) || new Map();
+    const names = new Map([...calls].map(([l, list]) => [l, new Set(list.flatMap(callNames))]));
+    const lines = highlightPython(src.text, /\.py$/.test(file), names, fileVarNames(file));
+    const digits = String(idx ? idx.total : 0).length;
+    clearMatches();
+    const body = $("#side-body");
+    body.dataset.key = key;
+    body.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:calc(${String(lines.length).length}ch + 14px)">${lines.map((h, i) => {
+      const n = i + 1;
+      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${n}</span><span class="seq-cell"></span><span class="code">${h || " "}</span></div>`;
+    }).join("")}</div>`;
+    markPicked();
+  }
+
+  // Update the step markers: sequence numbers on every line that ran, the current step, the target line.
+  function markSide() {
+    const idx = sideIdx(), file = side.file, body = $("#side-body");
+    const seqs = idx && idx.fileSeq.get(file);
+    const cur = side.seq && idx?.steps[side.seq];
+    const curLine = cur && cur.node.file === file ? cur.line : null;
+    body.querySelectorAll(".src-line.step, .src-line.target").forEach((el) => el.classList.remove("step", "target"));
+    if (seqs) for (const [line, list] of seqs) {
+      const cell = body.querySelector(`#src-${line} .seq-cell`);
+      if (cell) cell.innerHTML = seqCellHTML(list, line === curLine ? side.seq : null);
+    }
+    fitSeqColumn();
+    const target = document.getElementById("src-" + (curLine || side.line));
+    if (target) target.classList.add(curLine ? "step" : "target");
+    $("#side-file").textContent = `${file}:${curLine || side.line}`;
+    $("#side-out").disabled = !canStepOut();
+    $("#side-prev").disabled = $("#side-next").disabled = !(idx && idx.total);
+    const ranCount = seqs ? seqs.size : Object.keys(side.cache[side.reqId + "|" + file]?.ran || {}).length;
+    const lines = side.cache[side.reqId + "|" + file]?.lines_recorded;
+    const fnName = cur ? String(cur.node.fn).split(".").pop() : "";
+    const stepEl = $("#side-step");
+    if (idx && idx.total && seqs !== undefined) {
+      // "Step [n]/total · fn": type a step number and press Enter to jump to it.
+      if (!stepEl.querySelector("input")) stepEl.innerHTML = `Step <input type="text" inputmode="numeric" class="step-input" aria-label="Go to step" title="Type a step number and press Enter"><span class="step-of"></span><span class="step-fn"></span>`;
+      const inp = stepEl.querySelector("input");
+      if (document.activeElement !== inp) inp.value = side.seq || "";
+      inp.placeholder = "–";
+      inp.style.width = Math.max(2, String(idx.total).length) + 1 + "ch";
+      stepEl.querySelector(".step-of").textContent = `/${idx.total}`;
+      stepEl.querySelector(".step-fn").textContent = cur ? ` · ${fnName}` : "";
+      stepEl.title = cur ? `Step ${side.seq} of ${idx.total}, in ${cur.node.fn}` : `${idx.total} steps in this request`;
+    } else stepEl.innerHTML = "";
+    // Only notes that matter here: how to get step data, or that nothing in this file ran.
+    $("#side-note").innerHTML = !lines ? 'Start the backend with <code>--lines</code> to see which lines ran and in what order.'
+      : !ranCount ? "No line of this file ran in this request."
+      : seqs ? ""
+      : `<span class="ran-swatch"></span> ${ranCount} line${ranCount === 1 ? "" : "s"} ran (recorded before step numbers were added; call the endpoint again to get them)`;
+  }
+
+  // Make the step column exactly as wide as the widest step cell in this file.
+  function fitSeqColumn() {
+    const src = $("#side-body .src.has-seq");
+    if (!src) return;
+    src.style.setProperty("--seq-w", "0px");
+    let w = 0;
+    src.querySelectorAll(".seq-cell:not(:empty)").forEach((c) => { w = Math.max(w, c.scrollWidth); });
+    src.style.setProperty("--seq-w", Math.ceil(w + 8) + "px");
+  }
+
+  function seqCellHTML(list, active) {
+    // One number per line (the current step if it's on this line, else the first time it ran) and a count.
+    const shown = [active && list.includes(active) ? active : list[0]];
+    const more = list.length - 1;
+    const title = list.length > 3 ? `Ran ${list.length} times, at steps ${list.slice(0, 300).join(", ")}${list.length > 300 ? ", …" : ""}` : `Step${list.length > 1 ? "s" : ""} ${list.join(", ")}`;
+    return `<button type="button" class="sq-nav" data-nav="-1" title="Previous step" aria-label="Previous step">‹</button>` +
+      `<span class="sq-list" title="${title}">${shown.map((x) => x === "…" ? '<span class="sq-gap">…</span>' : `<button type="button" class="sq${x === active ? " active" : ""}" data-seq="${x}">${x}</button>`).join('<span class="sq-dot">·</span>')}${more > 0 ? `<span class="sq-more">+${more}</span>` : ""}</span>` +
+      `<button type="button" class="sq-nav" data-nav="1" title="Next step" aria-label="Next step">›</button>`;
+  }
+
+  // Go to step n of the request, opening another file if execution was there.
+  function goStep(n) {
+    const idx = sideIdx();
+    if (!idx || !idx.total) return;
+    if (n < 1) { toast("This is the first recorded step of the request."); return; }
+    if (n > idx.total) { toast("This is the last recorded step of the request."); return; }
+    const st = idx.steps[n];
+    if (!st) return;
+    if (st.node.file === side.file && !side.part) {
+      side.seq = n; side.node = st.node; side.line = st.line;
+      markSide();
+      document.getElementById("src-" + st.line)?.scrollIntoView({ block: "nearest" });
+    } else openSide(side.reqId, st.node.file, st.line, { nav: true, seq: n, node: st.node });
+  }
+
+  // The dotted name under the mouse on a code line, up to the clicked part: "Platforms.CUSTOMERAPP".
+  function nameAt(e, row) {
+    const code = row.querySelector(".code");
+    let node, off;
+    if (document.caretPositionFromPoint) { const p = document.caretPositionFromPoint(e.clientX, e.clientY); node = p?.offsetNode; off = p?.offset; }
+    else if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(e.clientX, e.clientY); node = r?.startContainer; off = r?.startOffset; }
+    if (!node || !code.contains(node)) return null;
+    const pre = document.createRange();
+    pre.setStart(code, 0);
+    pre.setEnd(node, off);
+    const text = code.textContent, at = pre.toString().length;
+    const isId = (c) => /[A-Za-z0-9_]/.test(c || "");
+    let a = at, b = at;
+    if (!isId(text[a]) && isId(text[a - 1])) a = b = at - 1;
+    if (!isId(text[a])) return null;
+    while (isId(text[a - 1])) a--;
+    while (isId(text[b])) b++;
+    // walk back over ".name" parts
+    let start = a;
+    while (text[start - 1] === "." && isId(text[start - 2])) { start -= 1; while (isId(text[start - 1])) start--; }
+    const chain = text.slice(start, b);
+    return /^[A-Za-z_][\w.]*$/.test(chain) && !/^\d/.test(chain) ? chain : null;
+  }
+
+  // Ctrl/⌘+click a name that isn't a call that ran: open where it is defined (Step out comes back here).
+  async function goToDefinition(line, name) {
+    let r;
+    try { r = await api(`/api/requests/${side.reqId}/definition?` + qs({ file: side.file, line, name })); }
+    catch (e) { toast(e.message, true); return; }
+    if (r.error) { toast(r.error, true); return; }
+    if (r.file === side.file && r.line === line) { toast(`${name} is defined on this line.`); return; }
+    side.history.push({ file: side.file, line, seq: side.seq, node: side.node });
+    await openSide(side.reqId, r.file, r.line, { nav: true, seq: null, node: null });
+    const el = document.getElementById("src-" + r.line);
+    if (el) { el.classList.remove("peek-flash"); void el.offsetWidth; el.classList.add("peek-flash"); setTimeout(() => el.classList.remove("peek-flash"), 1600); }
+    toast(`${name} → ${r.file}:${r.line}`);
+  }
+
+  // Ctrl/⌘+click on a line: step into the call made from it (the named one if a name was clicked).
+  function stepInto(line, name) {
+    const idx = sideIdx();
+    let list = idx?.callsFrom.get(side.file)?.get(line) || [];
+    if (!list.length) return false;
+    if (name) { const named = list.filter((c) => callNames(c).includes(name)); if (named.length) list = named; }
+    // When this line ran several times, pick the call made during the step being looked at.
+    const lineSeqs = idx.fileSeq.get(side.file)?.get(line) || [];
+    const cur = idx.steps[side.seq];
+    const active = cur && cur.node.file === side.file && cur.line === line ? side.seq : lineSeqs[0];
+    const c = (active != null && list.find((x) => x.call_seq != null && x.call_seq >= active)) || list[0];
+    side.history.push({ file: side.file, line, seq: side.seq, node: side.node });
+    const first = c.seq && c.seq.length ? c.seq[0][1] : null;
+    openSide(side.reqId, c.file, first ? idx.steps[first].line : c.line, { nav: true, seq: first, node: c });
+    return true;
+  }
+
+  function canStepOut() {
+    const idx = sideIdx();
+    return !!((side.node && idx?.parents.get(side.node.id)) || side.history.length);
+  }
+
+  // Back to the line that called the current function.
+  function stepOut() {
+    const idx = sideIdx();
+    const node = side.node || (side.seq && idx?.steps[side.seq]?.node);
+    const parent = node && idx?.parents.get(node.id);
+    if (parent && node.call_line != null) {
+      const back = side.history.length && side.history[side.history.length - 1];
+      if (back && back.file === parent.file && back.line === node.call_line) side.history.pop();
+      openSide(side.reqId, parent.file, node.call_line, { nav: true, seq: node.call_seq || null, node: parent });
+    } else if (side.history.length) {
+      const h = side.history.pop();
+      openSide(side.reqId, h.file, h.line, { nav: true, seq: h.seq, node: h.node });
+    }
+  }
+
+  $("#side-body").addEventListener("click", (e) => {
+    const nav = e.target.closest("[data-nav]");
+    const chip = e.target.closest("[data-seq]");
+    const row = e.target.closest(".src-line");
+    if (!row) return;
+    const line = +row.dataset.line;
+    if (nav) {
+      const list = sideIdx()?.fileSeq.get(side.file)?.get(line) || [];
+      const cur = sideIdx()?.steps[side.seq];
+      const active = cur && cur.node.file === side.file && cur.line === line ? side.seq : (+nav.dataset.nav > 0 ? list[0] : list[0]);
+      goStep(active + +nav.dataset.nav);
+      return;
+    }
+    if (chip) { goStep(+chip.dataset.seq); return; }
+    if ((e.ctrlKey || e.metaKey) && !side.part) {
+      e.preventDefault();
+      // A call that ran: step into it. Anything else: go to where the name is defined.
+      const call = e.target.closest(".py-call")?.textContent;
+      const chain = call ? null : nameAt(e, row);
+      if (call || (!chain && row.classList.contains("has-call"))) { if (stepInto(line, call)) return; }
+      if (chain) goToDefinition(line, chain);
+      return;
+    }
+    const name = e.target.closest(".py-var");
+    if (name && getSelection().isCollapsed) openVar(line, name.textContent);
+  });
+  const setCtrl = (on) => document.body.classList.toggle("ctrl-down", on);
+  addEventListener("keydown", (e) => { if (e.key === "Control" || e.key === "Meta") setCtrl(true); });
+  addEventListener("keyup", (e) => { if (e.key === "Control" || e.key === "Meta") setCtrl(false); });
+  addEventListener("blur", () => setCtrl(false));
+  $("#side-out").onclick = stepOut;
+  $("#side-step").addEventListener("keydown", (e) => {
+    const inp = e.target.closest(".step-input");
+    if (!inp) return;
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      const n = parseInt(inp.value, 10), total = sideIdx()?.total || 0;
+      if (!n || n < 1 || n > total) { toast(`Type a step between 1 and ${total}.`, true); return; }
+      inp.blur();
+      goStep(n);
+    } else if (e.key === "Escape") { inp.value = side.seq || ""; inp.blur(); }
+  });
+  $("#side-step").addEventListener("focusin", (e) => e.target.select?.());
+
+  // ---------------------------------------------------------------- code viewer: highlight matching words
+  // Like VS Code: select text and every match in the file is marked, with ticks on the right edge showing
+  // where they are. Esc or a plain click clears it.
+  function clearMatches() {
+    const body = $("#side-body");
+    const marks = body.querySelectorAll("mark.wmatch");
+    marks.forEach((m) => { const p = m.parentNode; p.replaceChild(document.createTextNode(m.textContent), m); p.normalize(); });
+    $("#match-rail").classList.add("hidden");
+    $("#match-rail").innerHTML = "";
+    side.match = null;
+    return marks.length > 0;
+  }
+
+  function highlightMatches(term) {
+    clearMatches();
+    if (!term || term.length > 80 || /\n/.test(term) || !term.trim()) return;
+    const isWord = /^\w+$/.test(term);
+    const re = new RegExp((isWord ? "(?<!\\w)" : "") + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + (isWord ? "(?!\\w)" : ""), "g");
+    const body = $("#side-body");
+    const lines = new Set();
+    body.querySelectorAll(".src-line .code").forEach((code) => {
+      const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      for (const node of nodes) {
+        const text = node.textContent;
+        re.lastIndex = 0;
+        if (!re.test(text)) continue;
+        re.lastIndex = 0;
+        const frag = document.createDocumentFragment();
+        let last = 0, m;
+        while ((m = re.exec(text))) {
+          frag.append(text.slice(last, m.index));
+          const mark = document.createElement("mark");
+          mark.className = "wmatch";
+          mark.textContent = m[0];
+          frag.append(mark);
+          last = m.index + m[0].length;
+        }
+        frag.append(text.slice(last));
+        node.parentNode.replaceChild(frag, node);
+        lines.add(+code.parentElement.dataset.line);
+      }
+    });
+    side.match = term;
+    if (!lines.size) return;
+    const total = body.querySelectorAll(".src-line").length || 1;
+    const rail = $("#match-rail");
+    const count = body.querySelectorAll("mark.wmatch").length;
+    rail.title = `${count} match${count === 1 ? "" : "es"} of “${term}” on ${lines.size} line${lines.size === 1 ? "" : "s"}`;
+    rail.innerHTML = [...lines].map((l) => `<i data-line="${l}" style="top:${((l - 1) / total) * 100}%" title="Line ${l}"></i>`).join("");
+    rail.style.right = (body.offsetWidth - body.clientWidth) + "px";  // sit beside the scrollbar, not on it
+    rail.classList.remove("hidden");
+  }
+
+  $("#side-body").addEventListener("mouseup", (e) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest("button")) return;
+    setTimeout(() => {
+      const sel = getSelection();
+      const text = sel && !sel.isCollapsed ? sel.toString() : "";
+      if (text && $("#side-body").contains(sel.anchorNode)) highlightMatches(text.trim());
+      else clearMatches();
+    }, 0);
+  });
+  $("#match-rail").addEventListener("click", (e) => {
+    const tick = e.target.closest("[data-line]");
+    if (tick) document.getElementById("src-" + tick.dataset.line)?.scrollIntoView({ block: "center" });
+  });
+  // Esc clears the highlights first; a second Esc collapses the panel.
+  addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && side.match && clearMatches()) e.stopPropagation();
+  }, true);
+
+  // ---------------------------------------------------------------- code viewer: variable values column
+  // Names that were given a value while this file's code ran are underlined. Click one and the right column
+  // shows every value it had in that function call, in full (captured by the agent with --lines).
+  function fileCalls(file) {
+    const idx = sideIdx();
+    if (!idx) return [];
+    idx.vars = idx.vars || new Map();
+    if (idx.vars.has(file)) return idx.vars.get(file);
+    const out = [];
+    (function walk(n) {
+      for (const c of n.children || []) {
+        if (c.file === file && (c.lines || c.args)) {
+          const vars = new Map();  // name -> [[line, short value], ...] in order
+          const set = (name, line, value) => {
+            if (name === "return" || name === "raised") return;
+            if (!vars.has(name)) vars.set(name, []);
+            vars.get(name).push([line, value]);
+          };
+          for (const [k, v] of Object.entries(c.args || {})) set(k, c.line, v);
+          for (const [line, changes] of c.lines || []) for (const [k, v] of Object.entries(changes || {})) set(k, line, v);
+          const ran = Object.keys(c.hits || {}).map(Number);
+          out.push({ node: c, vars, hits: new Set(ran), first: c.line, last: ran.length ? Math.max(...ran) : c.line });
+        }
+        walk(c);
+      }
+    })(side.trace?.calls || { children: [] });
+    idx.vars.set(file, out);
+    return out;
+  }
+
+  // line -> names recorded by a call whose code spans that line (so only the functions that ran get underlines)
+  function fileVarNames(file) {
+    const byLine = new Map();
+    for (const c of fileCalls(file)) for (let l = c.first; l <= c.last; l++) {
+      if (!byLine.has(l)) byLine.set(l, new Set());
+      for (const k of c.vars.keys()) byLine.get(l).add(k);
+    }
+    return byLine;
+  }
+
+  // The calls of this file in which `name` was set and that cover `line`.
+  function callsFor(file, line, name) {
+    const calls = fileCalls(file).filter((c) => c.vars.has(name));
+    let pool = calls.filter((c) => c.hits.has(line) || c.first === line);
+    if (!pool.length) pool = calls.filter((c) => c.first <= line && line <= c.last);
+    return pool;
+  }
+
+  side.valsOpen = localStorage.getItem("tracer.valsOpen") === "1";
+  side.valCache = {};
+  {
+    const vw = +localStorage.getItem("tracer.valsW");
+    if (vw) $("#side").style.setProperty("--vals-w", vw + "px");
+  }
+  function setValsOpen(on) {
+    side.valsOpen = on;
+    localStorage.setItem("tracer.valsOpen", on ? "1" : "0");
+    $("#side").classList.toggle("vals-open", on);
+    $("#side-vals-toggle").setAttribute("aria-pressed", String(on));
+    if (on) { renderVals(); roomForVals(); }
+  }
+  // Opening the values column widens the panel if the code would otherwise get squeezed.
+  function roomForVals() {
+    const el = $("#side");
+    if (el.classList.contains("hidden")) return;
+    const tree = side.treeOpen ? $("#side-tree").offsetWidth : 0;
+    const need = tree + 460 + (parseInt(getComputedStyle(el).getPropertyValue("--vals-w")) || 340);
+    if (el.offsetWidth < need) { setSideWidth(Math.min(sideMax(), need)); updateMaxButton(); }
+  }
+  $("#side-vals-toggle").onclick = () => setValsOpen(!side.valsOpen);
+
+  function openVar(line, name) {
+    const pool = callsFor(side.file, line, name);
+    if (!pool.length) return;
+    // Prefer the call being stepped through, else the last one that ran this line.
+    let i = pool.findIndex((c) => c.node === side.node);
+    if (i < 0) i = pool.length - 1;
+    side.vals = { reqId: side.reqId, file: side.file, line, name, pool, i };
+    markPicked();
+    if (!side.valsOpen) setValsOpen(true); else renderVals();
+  }
+
+  function markPicked() {
+    const v = side.vals;
+    $("#side-body").querySelectorAll(".py-var.picked").forEach((el) => el.classList.remove("picked"));
+    if (!v || v.file !== side.file || v.reqId !== side.reqId) return;
+    $("#side-body").querySelectorAll(".py-var").forEach((el) => { if (el.textContent === v.name) el.classList.add("picked"); });
+  }
+
+  async function renderVals() {
+    const box = $("#side-vals"), v = side.vals;
+    if (!v || v.reqId !== side.reqId) {
+      box.innerHTML = '<div class="vals-empty">Click an <span style="text-decoration:underline dotted">underlined</span> name in the code to see every value it had in this request.<br><br>Names are underlined when the backend runs with <code>--lines</code>.</div>';
+      return;
+    }
+    const c = v.pool[v.i], node = c.node;
+    const callPick = v.pool.length > 1 ? `<select class="vals-calls" id="vals-call">${v.pool.map((p, k) =>
+      `<option value="${k}"${k === v.i ? " selected" : ""}>Call ${k + 1} of ${v.pool.length}${p.node.seq?.length ? ` · from step ${p.node.seq[0][1]}` : ""}</option>`).join("")}</select>` : "";
+    box.innerHTML = `<div class="vals-head"><div class="vals-name">${esc(v.name)}</div>
+      <div class="vals-sub">in <code>${esc(node.fn)}</code></div>${callPick}</div><div class="vals-list" id="vals-list"><div class="spinner" style="padding:12px">Loading…</div></div>`;
+    const sel = $("#vals-call");
+    if (sel) sel.onchange = () => { v.i = +sel.value; renderVals(); };
+    let hist;
+    if (node.has_values) {
+      const key = `${v.reqId}|${node.id}|${v.name}`;
+      try { hist = side.valCache[key] || (side.valCache[key] = (await api(`/api/requests/${v.reqId}/var?` + qs({ node: node.id, name: v.name }))).history); }
+      catch (e) { $("#vals-list").innerHTML = `<div class="error-box" style="margin:10px">${esc(e.message)}</div>`; return; }
+      if (side.vals !== v || v.pool[v.i] !== c) return;
+    }
+    // Older traces (or past the size limit) only have the short descriptions.
+    const short = !hist || !hist.length;
+    if (short) hist = (c.vars.get(v.name) || []).map(([line, value]) => ({ line, value: { t: "", v: String(value) } }));
+    const list = [...hist].reverse();  // latest first
+    $("#vals-list").innerHTML = (short ? `<div class="vals-empty" style="padding:8px 10px">${node.values_truncated ? "This request hit the size limit for full values, so" : "This trace was recorded before full values were captured, so"} only short descriptions are shown. Call the endpoint again to get full values.</div>` : "") +
+      list.map((h, k) => `<details class="val-set"${k === 0 ? " open" : ""}><summary>${k === 0 ? "<b>Latest</b> · " : ""}${h.line === node.line ? `passed in (line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>)` : `set on line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>`}${list.length > 1 ? ` · ${list.length - k} of ${list.length}` : ""}</summary><div class="vt">${valHTML(h.value, null, 0)}</div></details>`).join("");
+  }
+
+  // A captured value as an expandable tree. Scalars: {t, v}; lists: {t, n, c, more}; dicts/objects: {t, n, e, more, pk}.
+  function valHTML(x, key, depth) {
+    const k = key == null ? "" : `<span class="k">${esc(key)}</span>: `;
+    if (!x || typeof x !== "object") return `<div class="row">${k}<span class="sv">${esc(String(x))}</span></div>`;
+    const kids = x.c ? x.c.map((y, i) => [String(i), y]) : x.e;
+    if (!kids) {
+      const cls = x.t === "masked" ? "mask" : x.t === "limit" ? "more" : x.t === "str" ? "s" : /^(int|float|Decimal)$/.test(x.t) ? "n" : /^(bool|None)$/.test(x.t) ? "b" : "";
+      const ty = x.t && !/^(str|int|float|bool|None|masked|limit)$/.test(x.t) ? ` <span class="ty">${esc(x.t)}</span>` : "";
+      return `<div class="row">${k}<span class="sv ${cls}">${esc(x.v)}</span>${ty}</div>`;
+    }
+    const label = `${esc(x.t)}${x.pk != null ? ` pk=${esc(x.pk)}` : ""} <span class="ty">(${x.n} ${x.c ? "item" : "field"}${x.n === 1 ? "" : "s"})</span>`;
+    const more = x.more ? `<div class="more">… +${x.more} more (size limit)</div>` : "";
+    return `<details${depth < 2 ? " open" : ""}><summary>${k}${label}</summary><div>${kids.map(([kk, y]) => valHTML(y, kk, depth + 1)).join("") || '<div class="more">empty</div>'}${more}</div></details>`;
+  }
+
+  $("#side-vals").addEventListener("click", (e) => {
+    const b = e.target.closest(".goto-line");
+    if (!b) return;
+    e.preventDefault();
+    const v = side.vals, line = +b.dataset.line;
+    if (v.file !== side.file) openSide(side.reqId, v.file, line, { nav: true });
+    else { side.line = line; markSide(); document.getElementById("src-" + line)?.scrollIntoView({ block: "center" }); }
+  });
+
+  (() => {
+    const grip = $("#vals-grip");
+    let drag = false;
+    grip.addEventListener("pointerdown", (e) => { drag = true; grip.setPointerCapture(e.pointerId); document.body.classList.add("side-resizing"); e.preventDefault(); });
+    grip.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      const w = Math.round(Math.max(200, Math.min($("#side").offsetWidth - 240, $("#side").getBoundingClientRect().right - e.clientX)));
+      $("#side").style.setProperty("--vals-w", w + "px");
+      localStorage.setItem("tracer.valsW", String(w));
+    });
+    const end = () => { drag = false; document.body.classList.remove("side-resizing"); };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+  })();
+  setValsOpen(side.valsOpen);
+
+  // Header Prev/Next: step from the current step, or, before any step is picked, from the line shown.
+  function stepBy(delta) {
+    const idx = sideIdx();
+    if (!idx || !idx.total) return;
+    if (side.seq) { goStep(side.seq + delta); return; }
+    const fileSeqs = idx.fileSeq.get(side.file);
+    const here = fileSeqs && fileSeqs.get(side.line);
+    if (here) { goStep(here[0] + delta); return; }
+    // The shown line didn't run: go to the nearest line of this file that did (or the first step).
+    if (fileSeqs && fileSeqs.size) {
+      const lines = [...fileSeqs.keys()].sort((a, b) => a - b);
+      const after = lines.find((l) => l >= side.line);
+      const pick = delta > 0 ? (after ?? lines[lines.length - 1]) : ([...lines].reverse().find((l) => l <= side.line) ?? lines[0]);
+      goStep(fileSeqs.get(pick)[0]);
+    } else goStep(1);
+  }
+  $("#side-prev").onclick = () => stepBy(-1);
+  $("#side-next").onclick = () => stepBy(1);
+
+  function showSide() {
+    const panel = $("#side");
+    if (!panel.classList.contains("hidden")) return;
+    setSideWidth(+localStorage.getItem("tracer.sideW") || SIDE_DEFAULT(), false);
+    panel.classList.remove("hidden");
+    document.body.classList.add("side-open");
+    updateSideTab();
+    updateMaxButton();
+    if (side.treeOpen) loadTree();
+  }
+
+  // Collapse the panel; it keeps its file, line and step, and the Code tab on the right edge brings it back.
+  function closeSide() {
+    $("#side").classList.add("hidden");
+    document.body.classList.remove("side-open", "side-full");
+    updateSideTab();
+  }
+
+  function updateSideTab() {
+    const hidden = !$("#side").classList.contains("hidden");
+    $("#side-tab").classList.toggle("hidden", hidden || !(side.file || state.detail));
+  }
+
+  $("#side-tab").onclick = () => {
+    // Same request: reopen exactly where it was left. Another request selected: start fresh for it.
+    if (side.file && side.reqId && (!state.detail || side.reqId === state.detail.id)) { showSide(); return; }
+    const d = state.detail;
+    if (!d) return;
+    // Nothing opened yet: start at the view that handled the request (or the first file that ran).
+    const loc = d.resolver?.view_loc || (() => { const c = (d.calls?.children || []).find((x) => isProjectFile(x.file)); return c && [c.file, c.line]; })();
+    if (loc) openSide(d.id, loc[0], loc[1]);
+    else { side.reqId = d.id; side.trace = d; showSide(); }
+  };
+
+  // ---------------------------------------------------------------- full width
+  // Full page: the code viewer covers the whole page, like the full-screen flowchart. Esc or the button exits.
+  const setSideFull = (on) => { document.body.classList.toggle("side-full", on); updateMaxButton(); };
+  $("#side-max").onclick = () => setSideFull(!document.body.classList.contains("side-full"));
+  addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && document.body.classList.contains("side-full") && !e.defaultPrevented && !side.match) { setSideFull(false); e.stopImmediatePropagation(); }
+  }, true);
+  function updateMaxButton() {
+    const full = document.body.classList.contains("side-full");
+    $("#side-max").innerHTML = full ? ICONS.restore : ICONS.square;
+    $("#side-max").title = $("#side-max").ariaLabel = full ? "Exit full page (Esc)" : "Full page";
+  }
+
+  // ---------------------------------------------------------------- file explorer (read-only), synced with the viewer
+  side.treeOpen = localStorage.getItem("tracer.treeOpen") !== "0";
+  side.openDirs = new Set();
+  side.trees = {};
+
+  function applyTreeOpen() {
+    $("#side").classList.toggle("tree-hidden", !side.treeOpen);
+    $("#side-tree-toggle").setAttribute("aria-pressed", String(side.treeOpen));
+  }
+  applyTreeOpen();
+  $("#side-tree-toggle").onclick = () => {
+    side.treeOpen = !side.treeOpen;
+    localStorage.setItem("tracer.treeOpen", side.treeOpen ? "1" : "0");
+    applyTreeOpen();
+    if (side.treeOpen) loadTree();
+  };
+  {
+    const tw = +localStorage.getItem("tracer.treeW");
+    if (tw) $("#side").style.setProperty("--tree-w", tw + "px");
+  }
+
+  async function loadTree() {
+    const reqId = side.reqId;
+    if (!reqId || !side.treeOpen) return;
+    const nav = $("#side-tree");
+    if (!side.trees[reqId]) {
+      if (side.treeLoading === reqId) return;  // already on its way
+      side.treeLoading = reqId;
+      nav.innerHTML = '<div class="spinner" style="padding:10px">Loading files…</div>';
+      try { side.trees[reqId] = buildTree(await api(`/api/requests/${reqId}/tree`)); }
+      catch (e) { nav.innerHTML = `<div class="error-box" style="margin:8px">${esc(e.message)}</div>`; nav.dataset.req = reqId; return; }
+      finally { side.treeLoading = null; }
+      if (side.reqId !== reqId) return;
+    }
+    nav.dataset.req = reqId;
+    revealInTree(side.file);
+  }
+
+  function buildTree(r) {
+    const root = { name: r.root, path: "", dirs: new Map(), files: [] };
+    const traced = new Set(r.traced || []);
+    for (const [path, secret] of r.files) {
+      const parts = path.split("/");
+      let node = root;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const p = parts.slice(0, i + 1).join("/");
+        if (!node.dirs.has(parts[i])) node.dirs.set(parts[i], { name: parts[i], path: p, dirs: new Map(), files: [] });
+        node = node.dirs.get(parts[i]);
+      }
+      node.files.push({ name: parts[parts.length - 1], path, secret: !!secret, traced: traced.has(path) });
+    }
+    // Folders that contain a file from this trace get a dot too.
+    (function mark(n) { n.traced = n.files.some((f) => f.traced); for (const d of n.dirs.values()) n.traced = mark(d) || n.traced; return n.traced; })(root);
+    return { root, truncated: r.truncated };
+  }
+
+  function treeHTML(n, depth) {
+    const pad = (d) => `style="padding-left:${8 + d * 12}px"`;
+    const dirs = [...n.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const files = [...n.files].sort((a, b) => a.name.localeCompare(b.name));
+    return dirs.map((d) => {
+      const open = side.openDirs.has(d.path);
+      return `<div class="tr-row tr-dir${d.traced ? " traced" : ""}" data-dir="${esc(d.path)}" ${pad(depth)} title="${esc(d.path)}"><span class="tr-caret">${open ? "▾" : "▸"}</span>${esc(d.name)}</div>` +
+        (open ? treeHTML(d, depth + 1) : "");
+    }).join("") + files.map((f) => `<div class="tr-row tr-file${f.traced ? " traced" : ""}${f.secret ? " secret" : ""}${f.path === side.file ? " current" : ""}" data-file="${esc(f.path)}" ${pad(depth)} title="${esc(f.path)}${f.traced ? " · ran in this request" : ""}${f.secret ? " · may hold secrets, not shown" : ""}"><span class="tr-caret"></span>${f.secret ? "🔒 " : ""}${esc(f.name)}</div>`).join("");
+  }
+
+  function paintTree() {
+    const t = side.trees[side.reqId];
+    const nav = $("#side-tree");
+    if (!t) return;
+    nav.innerHTML = `<div class="tr-head">${esc(t.root.name)}</div>${treeHTML(t.root, 0)}${t.truncated ? '<div class="note" style="margin:6px">Very large project: only the first 20,000 files are listed.</div>' : ""}`;
+  }
+
+  // Keep the explorer in step with the viewer: open the folders of the shown file, highlight and scroll to it.
+  function revealInTree(file) {
+    if (!side.treeOpen || !side.trees[side.reqId]) { if (side.treeOpen && side.reqId && $("#side-tree").dataset.req !== side.reqId) loadTree(); return; }
+    if (file) { const parts = file.split("/"); for (let i = 1; i < parts.length; i++) side.openDirs.add(parts.slice(0, i).join("/")); }
+    paintTree();
+    const cur = $("#side-tree .tr-file.current");
+    if (cur) cur.scrollIntoView({ block: "nearest" });
+  }
+
+  $("#side-tree").addEventListener("click", (e) => {
+    const dir = e.target.closest("[data-dir]");
+    if (dir) {
+      const p = dir.dataset.dir;
+      side.openDirs.has(p) ? side.openDirs.delete(p) : side.openDirs.add(p);
+      paintTree();
+      return;
+    }
+    const f = e.target.closest(".tr-file");
+    if (f && f.dataset.file !== side.file) openSide(side.reqId, f.dataset.file, 1, { nav: true, seq: null, node: null });
+  });
+
+  (() => {
+    const grip = $("#tree-grip");
+    let drag = false;
+    grip.addEventListener("pointerdown", (e) => { drag = true; grip.setPointerCapture(e.pointerId); document.body.classList.add("side-resizing"); e.preventDefault(); });
+    grip.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      const w = Math.round(Math.max(140, Math.min($("#side").offsetWidth - 200, e.clientX - $("#side").getBoundingClientRect().left)));
+      $("#side").style.setProperty("--tree-w", w + "px");
+      localStorage.setItem("tracer.treeW", String(w));
+    });
+    const end = () => { drag = false; document.body.classList.remove("side-resizing"); };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+  })();
+
+  $("#side-close").onclick = closeSide;
+  $("#side-vsc").innerHTML = ICON_VSC;
+  for (const [id, icon] of [["side-tree-toggle", "files"], ["side-prev", "prev"], ["side-next", "next"], ["side-out", "out"], ["side-vals-toggle", "values"], ["side-max", "square"], ["side-close", "close"]]) $("#" + id).innerHTML = ICONS[icon];
+  $("#side-vsc").onclick = () => side.file && openInVSCode(side.reqId, side.file, side.line);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#side").classList.contains("hidden") && !document.querySelector(".flow-overlay")) closeSide();
+  });
+  (() => {
+    const grip = $("#side-grip");
+    let drag = false;
+    grip.addEventListener("pointerdown", (e) => { drag = true; grip.setPointerCapture(e.pointerId); document.body.classList.add("side-resizing"); e.preventDefault(); });
+    grip.addEventListener("pointermove", (e) => { if (drag) { setSideWidth(innerWidth - GAP - e.clientX); updateMaxButton(); } });
+    const end = () => { drag = false; document.body.classList.remove("side-resizing"); };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+    grip.addEventListener("dblclick", () => { setSideWidth(SIDE_DEFAULT()); updateMaxButton(); });
+    grip.addEventListener("keydown", (e) => {
+      const w = $("#side").offsetWidth;
+      if (e.key === "ArrowLeft") { setSideWidth(w + 40); e.preventDefault(); }
+      if (e.key === "ArrowRight") { setSideWidth(w - 40); e.preventDefault(); }
+    });
+    addEventListener("resize", () => { if (side.file) setSideWidth($("#side").offsetWidth, false); });
+  })();
+
+  // ------------------------------------------------------------------ request list: resize + collapse
+  (() => {
+    const grip = $("#list-grip"), split = $("#requests-view");
+    const clamp = (w) => Math.round(Math.max(220, Math.min(innerWidth * 0.6, w)));
+    const setW = (w, save = true) => {
+      w = clamp(w);
+      document.body.style.setProperty("--list-w", w + "px");
+      if (save) localStorage.setItem("tracer.listW", String(w));
+    };
+    const saved = +localStorage.getItem("tracer.listW");
+    if (saved) setW(saved, false);
+    const setCollapsed = (on) => {
+      document.body.classList.toggle("list-collapsed", on);
+      localStorage.setItem("tracer.listCollapsed", on ? "1" : "");
+    };
+    if (localStorage.getItem("tracer.listCollapsed")) setCollapsed(true);
+    $("#list-collapse").onclick = () => setCollapsed(true);
+    $("#list-expand").onclick = () => setCollapsed(false);
+    let drag = false;
+    grip.addEventListener("pointerdown", (e) => { drag = true; grip.setPointerCapture(e.pointerId); document.body.classList.add("list-resizing"); e.preventDefault(); });
+    grip.addEventListener("pointermove", (e) => { if (drag) setW(e.clientX - split.getBoundingClientRect().left); });
+    const end = () => { drag = false; document.body.classList.remove("list-resizing"); };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+    grip.addEventListener("dblclick", () => { document.body.style.removeProperty("--list-w"); localStorage.removeItem("tracer.listW"); });
+    grip.addEventListener("keydown", (e) => {
+      const w = $(".list-pane").offsetWidth;
+      if (e.key === "ArrowLeft") { setW(w - 40); e.preventDefault(); }
+      if (e.key === "ArrowRight") { setW(w + 40); e.preventDefault(); }
+    });
+  })();
+
+  // Small Python highlighter for the side panel; returns one HTML string per line.
+  const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self cls".split(" "));
+  const PY_RE = /([rRbBuUfF]{0,2}"""[\s\S]*?"""|[rRbBuUfF]{0,2}'''[\s\S]*?'''|[rRbBuUfF]{0,2}"(?:\\.|[^"\\\n])*"|[rRbBuUfF]{0,2}'(?:\\.|[^'\\\n])*')|(#[^\n]*)|(@[\w.]+)|\b(\d[\d_]*(?:\.\d+)?)\b|\b([A-Za-z_]\w*)\b/g;
+  function highlightPython(text, isPy, callNamesByLine, varNames) {
+    const out = [""];
+    const push = (s, cls) => {
+      s.split("\n").forEach((part, i) => {
+        if (i) out.push("");
+        if (part) out[out.length - 1] += cls ? `<span class="${cls}">${esc(part)}</span>` : esc(part);
+      });
+    };
+    const isCall = (name) => callNamesByLine && callNamesByLine.get(out.length)?.has(name);
+    const isVar = (name) => varNames && varNames.get(out.length)?.has(name);
+    if (!isPy) { push(text); return out; }
+    let last = 0, m, prevWord = "";
+    PY_RE.lastIndex = 0;
+    while ((m = PY_RE.exec(text))) {
+      push(text.slice(last, m.index));
+      if (m[1]) push(m[1], "py-s");
+      else if (m[2]) push(m[2], "py-c");
+      else if (m[3]) push(m[3], "py-d");
+      else if (m[4]) push(m[4], "py-n");
+      else if (m[5]) push(m[5], (m[5] === "self" || m[5] === "cls") && isVar(m[5]) ? "py-k py-var" : PY_KW.has(m[5]) ? "py-k" : (prevWord === "def" || prevWord === "class") ? "py-f" : isCall(m[5]) ? "py-call"
+        : isVar(m[5]) && text[m.index - 1] !== "." ? "py-var" : "");
+      prevWord = m[5] || "";
+      last = PY_RE.lastIndex;
+    }
+    push(text.slice(last));
+    return out;
+  }
+
+  // ------------------------------------------------------------------ SQL helpers
+  const KW = "SELECT|DISTINCT|FROM|WHERE|AND|OR|NOT|IN|IS|NULL|AS|ON|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|JOIN|LATERAL|GROUP|BY|ORDER|HAVING|LIMIT|OFFSET|INSERT|INTO|VALUES|UPDATE|SET|DELETE|RETURNING|UNION|ALL|EXISTS|CASE|WHEN|THEN|ELSE|END|ASC|DESC|LIKE|ILIKE|BETWEEN|COUNT|SUM|AVG|MIN|MAX|COALESCE|CAST|WITH|FOR|NULLS|FIRST|LAST|TRUE|FALSE|SAVEPOINT|RELEASE|ROLLBACK|BEGIN|COMMIT|CONFLICT|DO|NOTHING|EXTRACT|INTERVAL|ANY|DEFAULT";
+  const KW_RE = new RegExp("\\b(" + KW + ")\\b", "gi");
+  const BREAK_RE = /\s+(FROM|WHERE|INNER JOIN|LEFT OUTER JOIN|LEFT JOIN|RIGHT OUTER JOIN|RIGHT JOIN|FULL OUTER JOIN|CROSS JOIN|JOIN|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|VALUES|SET|RETURNING|UNION ALL|UNION|ON CONFLICT)\b/gi;
+
+  function splitStrings(sql) {
+    // [{s, str:bool}] keeping quoted literals intact
+    const parts = [];
+    const re = /'(?:[^']|'')*'/g;
+    let last = 0, m;
+    while ((m = re.exec(sql))) {
+      if (m.index > last) parts.push({ s: sql.slice(last, m.index), str: false });
+      parts.push({ s: m[0], str: true });
+      last = re.lastIndex;
+    }
+    if (last < sql.length) parts.push({ s: sql.slice(last), str: false });
+    return parts;
+  }
+
+  function formatSQL(sql) {
+    return splitStrings(sql || "").map((p) => p.str ? p.s : p.s
+      .replace(BREAK_RE, (m, kw) => "\n" + kw.toUpperCase())
+      .replace(/\s+(AND|OR)\s+(?=[("A-Za-z])/g, (m, kw) => "\n  " + kw.toUpperCase() + " ")
+    ).join("").trim();
+  }
+
+  const TOK_RE = new RegExp('("(?:[^"]|"")*")|\\b(' + KW + ')\\b|\\b(\\d+(?:\\.\\d+)?)\\b', "gi");
+  function highlightSQL(sql) {
+    return splitStrings(sql || "").map((p) => {
+      if (p.str) return '<span class="s">' + esc(p.s) + "</span>";
+      let out = "", last = 0, m;
+      TOK_RE.lastIndex = 0;
+      while ((m = TOK_RE.exec(p.s))) {
+        out += esc(p.s.slice(last, m.index));
+        const cls = m[1] ? "i" : m[2] ? "k" : "n";
+        out += `<span class="${cls}">${esc(m[0])}</span>`;
+        last = TOK_RE.lastIndex;
+      }
+      return out + esc(p.s.slice(last));
+    }).join("");
+  }
+
+  function shortSQL(sql) {
+    let s = (sql || "").replace(/\s+/g, " ").trim();
+    s = s.replace(/^SELECT (DISTINCT )?.*? FROM /i, (m, d) => "SELECT " + (d || "") + "… FROM ");
+    s = s.replace(/^INSERT INTO (\S+) \(.*?\) VALUES/i, "INSERT INTO $1 (…) VALUES");
+    s = s.replace(/"/g, "");
+    return s.length > 220 ? s.slice(0, 220) + "…" : s;
+  }
+
+  // ------------------------------------------------------------------ call tree helpers
+  // Comprehensions and generator expressions are folded into the function that contains them.
+  const INLINE_RE = /<(genexpr|listcomp|dictcomp|setcomp)>$/;
+  function inlineChildren(children, into) {
+    const out = [];
+    for (const c of children || []) {
+      if (INLINE_RE.test(c.fn)) {
+        if (into) into.push(...(c.q || []));
+        out.push(...inlineChildren(c.children, into));
+      } else out.push(c);
+    }
+    return out;
+  }
+  function collapse(node) {
+    const merged = [];
+    const index = new Map();
+    const extraQ = [];
+    const kids = inlineChildren(node.children, extraQ);
+    if (extraQ.length) node.q = [...new Set([...(node.q || []), ...extraQ])];
+    for (const child of kids) {
+      child.children = inlineChildren(child.children, (child.q = child.q || []));
+      const key = child.fn + "|" + child.file;
+      const dur = (child.t1 ?? child.t0) - child.t0;
+      let m = index.get(key);
+      if (m) {
+        m.count += 1; m.ms += dur; m.q.push(...(child.q || [])); m.kids.push(child);
+      } else {
+        m = { fn: child.fn, file: child.file, line: child.line, count: 1, ms: dur, q: [...(child.q || [])], kids: [child], t0: child.t0 };
+        index.set(key, m);
+        merged.push(m);
+      }
+    }
+    for (const m of merged) {
+      m.children = collapse({ children: m.kids.flatMap((k) => k.children || []) });
+      delete m.kids;
+    }
+    return merged;
+  }
+  const subtreeQueries = (m) => m.q.length + m.children.reduce((a, c) => a + subtreeQueries(c), 0);
+
+  // ------------------------------------------------------------------ data loading
+  async function loadStatus() {
+    try {
+      const s = await api("/api/status");
+      const sel = $("#app-select");
+      const current = state.app || s.apps[0] || "";
+      sel.innerHTML = s.apps.length ? s.apps.map((a) => `<option ${a === current ? "selected" : ""}>${esc(a)}</option>`).join("") : '<option value="">no backend yet</option>';
+      state.app = current;
+      state.agents = s.agents;
+    } catch (e) { /* collector down */ }
+  }
+
+  async function loadRequests() {
+    state.requests = await api("/api/requests?" + qs({ app: state.app, q: state.q, method: [...state.methods].join(","), route: state.route?.route, limit: 500 }))
+      .catch(() => []);
+    if (state.route) state.requests = state.requests.filter((r) => r.method === state.route.method);
+    renderList();
+  }
+
+  async function select(id, { keepTab = false } = {}) {
+    state.selected = id;
+    state.returnTo = null;
+    if (!keepTab) state.tab = location.hash.split("/")[3] || state.tab || "overview";
+    state.open = new Set();
+    history.replaceState(null, "", `#/requests/${id}/${state.tab}`);
+    renderList();
+    $("#detail").innerHTML = '<div class="tab-body spinner">Loading trace…</div>';
+    try {
+      state.detail = await api(`/api/requests/${id}`);
+      if (ask.reqId && ask.reqId !== id) { if (!$("#ask").classList.contains("hidden")) closeAsk(); ask.key = null; }
+      renderDetail();
+      placeAsk();
+    } catch (e) {
+      $("#detail").innerHTML = `<div class="tab-body"><div class="error-box">${esc(e.message)}</div></div>`;
+    }
+  }
+
+  // ------------------------------------------------------------------ list
+  function renderList() {
+    const ul = $("#request-list");
+    $("#list-count").textContent = `${state.requests.length} request${state.requests.length === 1 ? "" : "s"}`;
+    const rf = $("#route-filter");
+    if (state.route) {
+      rf.classList.remove("hidden");
+      rf.innerHTML = `${esc(state.route.method)} ${esc(state.route.route)} <button title="Remove filter">×</button>`;
+      rf.querySelector("button").onclick = () => { state.route = null; loadRequests(); };
+    } else rf.classList.add("hidden");
+    ul.innerHTML = state.requests.map((r) => itemHTML(r)).join("");
+    if (!state.requests.length && !state.selected) $("#detail").innerHTML = $("#empty-template").innerHTML;
+  }
+
+  function itemHTML(r, isNew) {
+    return `<li data-id="${r.id}" class="${r.id === state.selected ? "active" : ""} ${isNew ? "new" : ""}">
+      <span class="method ${esc(r.method)}">${esc(r.method)}</span>
+      <span class="path" title="${esc(r.path)}">${esc(r.path)}</span>
+      <span class="status-code ${statusClass(r.status)}">${r.status ?? "ERR"}</span>
+      <span class="meta">
+        <span>${fmtMs(r.duration_ms)}</span>
+        <span class="qc ${qcClass(r.query_count)}">${r.query_count} SQL · ${fmtMs(r.sql_ms)}</span>
+        <span data-ts="${r.ts}">${ago(r.ts)}</span>
+      </span>
+    </li>`;
+  }
+
+  // ------------------------------------------------------------------ detail
+  function renderDetail() {
+    const d = state.detail;
+    if (!d) return;
+    updateSideTab();
+    const req = d.request, res = d.resolver || {}, resp = d.response || {};
+    const a = d.analysis;
+    const sqlPct = d.duration_ms ? Math.min(100, (d.sql_ms / d.duration_ms) * 100) : 0;
+    const warnCount = (a.findings || []).filter((f) => f.severity !== "info").length;
+    const tabs = [
+      ["overview", "Overview", warnCount ? `⚠ ${warnCount}` : ""],
+      ["sql", "SQL", d.queries.length],
+      ["tables", "Tables & indexes", a.tables.length],
+      ["flow", "Flowchart", ""],
+      ["tree", "Call tree", ""],
+      ["walk", "Walkthrough", ""],
+      ["http", "Request / response", ""],
+    ];
+    $("#detail").innerHTML = `
+      <div class="detail-head">
+        <div class="detail-title">
+          <span class="method ${esc(req.method)}">${esc(req.method)}</span>
+          <h1>${esc(req.path)}${req.query ? `<span class="muted">?${esc(req.query)}</span>` : ""}</h1>
+          <span class="status-code ${statusClass(resp.status)}">${resp.status ?? "ERR"}</span>
+          <div class="detail-actions">
+            <span class="runall-status" id="runall-status">${runAllStatusHTML(d)}</span>
+            <button type="button" id="runall-btn" class="runall-btn" title="Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns and the walkthrough. Ones already written are skipped.">${ICON_CLAUDE} Run all AI</button>
+            <a href="/api/requests/${d.id}/export.md" download><button title="Markdown document of this endpoint, with EXPLAIN details">Export .md</button></a>
+            <a href="/api/requests/${d.id}/export.json" download><button>Export .json</button></a>
+          </div>
+        </div>
+        <div class="detail-sub">
+          ${res.route ? `<span>route <code>${esc(res.route)}</code></span>` : ""}
+          ${res.view ? `<span>view <code>${esc(res.view)}</code></span>` : ""}
+          ${res.actions ? `<span>action <code>${esc(res.actions[req.method.toLowerCase()] || "")}</code></span>` : ""}
+          <span>${new Date(d.ts * 1000).toLocaleString()}</span>
+          ${d.truncated ? '<span class="chip warn">trace truncated (very large)</span>' : ""}
+          ${d.error ? `<span class="chip bad">${esc(d.error)}</span>` : ""}
+        </div>
+        <div class="cards">
+          <div class="card"><div class="label">Total time</div><div class="value">${fmtMs(d.duration_ms)}</div></div>
+          <div class="card"><div class="label">Time in SQL</div><div class="value">${fmtMs(d.sql_ms)}</div><div class="bar"><i style="width:${sqlPct}%"></i></div></div>
+          <div class="card"><div class="label">SQL statements</div><div class="value qc ${qcClass(d.query_count)}">${d.query_count}</div></div>
+          <div class="card"><div class="label">Tables touched</div><div class="value">${a.tables.length}</div></div>
+        </div>
+      </div>
+      <div class="tabs">${tabs.map(([k, label, c]) => `<button data-tab="${k}" class="${state.tab === k ? "active" : ""}">${label}${c !== "" ? `<span class="count">${c}</span>` : ""}</button>`).join("")}</div>
+      <div class="tab-body" id="tab-body"></div>`;
+    $("#runall-btn").onclick = () => runAllAI(d);
+    paintRunAll(d);
+    $("#detail .tabs").onclick = (e) => {
+      const b = e.target.closest("button[data-tab]");
+      if (!b) return;
+      state.tab = b.dataset.tab;
+      state.returnTo = null;
+      history.replaceState(null, "", `#/requests/${d.id}/${state.tab}`);
+      $("#detail .tabs").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+      renderTab();
+    };
+    renderTab();
+  }
+
+  function renderTab() {
+    const body = $("#tab-body");
+    ({ overview: renderOverview, sql: renderSQL, tables: renderTables, flow: renderFlow, tree: renderTree, walk: renderWalk, http: renderHTTP }[state.tab] || renderOverview)(body);
+  }
+
+  const TAB_NAMES = { overview: "Overview", tables: "Tables & indexes", flow: "Flowchart", tree: "Call tree", walk: "Walkthrough", http: "Request / response" };
+
+  function gotoQuery(i) {
+    if (state.tab !== "sql") {
+      // Remember where the jump came from, so "Back" can return there.
+      state.returnTo = { tab: state.tab, scroll: $("#detail").scrollTop, id: state.detail.id, q: i };
+    }
+    state.tab = "sql";
+    state.open.add(i);
+    renderDetail();
+    requestAnimationFrame(() => {
+      const el = document.getElementById("q-" + i);
+      if (el) { el.scrollIntoView({ block: "center" }); el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1500); }
+    });
+  }
+
+  function goBack() {
+    const r = state.returnTo;
+    state.returnTo = null;
+    if (!r || r.id !== state.detail?.id) return;
+    state.tab = r.tab;
+    history.replaceState(null, "", `#/requests/${r.id}/${r.tab}`);
+    renderDetail();
+    // Tabs that load data render a moment later; restore the scroll position once they have.
+    let tries = 0;
+    const restore = () => {
+      const pane = $("#detail");
+      pane.scrollTop = r.scroll;
+      const back = pane.querySelector(`#tab-body [data-q="${r.q}"]`);
+      if (back) { back.classList.add("flash-link"); setTimeout(() => back.classList.remove("flash-link"), 1500); }
+      if (Math.abs(pane.scrollTop - r.scroll) > 4 && ++tries < 20) setTimeout(restore, 100);
+    };
+    requestAnimationFrame(restore);
+  }
+
+  // ---------------------------------------------------------------- overview
+  function renderOverview(body) {
+    const d = state.detail, a = d.analysis, qs_ = d.queries;
+    const total = Math.max(d.duration_ms || 1, 1);
+    const found = a.findings || [];
+    const marks = qs_.map((q) => `<i class="${a.slow.includes(q.i) ? "slow" : ""}" data-q="${q.i}" title="#${q.i + 1} ${esc(q.op)} ${fmtMs(q.ms)}" style="left:${(q.t0 / total) * 100}%;width:${Math.max(0.15, (q.ms / total) * 100)}%"></i>`).join("");
+    const topFns = collapseFlat(d.calls).sort((x, y) => y.q - x.q).filter((x) => x.q).slice(0, 8);
+    body.innerHTML = `
+      ${definedHTML(d)}
+      <div class="section api-sum" id="api-sum">${apiSumHTML(apiSumState(d))}</div>
+      ${findingsHTML(found)}
+      <div class="section">
+        <h3>SQL timeline <span class="muted">· each mark is one statement, placed when it ran during the request</span></h3>
+        <div class="timeline">${marks}</div>
+        <div class="timeline-axis"><span>0 ms</span><span>${fmtMs(total / 2)}</span><span>${fmtMs(total)}</span></div>
+      </div>
+      <div class="section">
+        <h3>Tables touched</h3>
+        ${a.tables.length ? a.tables.map((t) => `<span class="chip db" title="${t.count} statements, ${fmtMs(t.ms)}">${esc(t.table)} · ${Object.entries(t.ops).map(([o, c]) => o + "×" + c).join(" ")}</span>`).join(" ") : '<span class="muted">No tables (no SQL ran).</span>'}
+      </div>
+      ${filesHTML(d)}
+      ${topFns.length ? `<div class="section"><h3>Functions that ran the most SQL</h3>
+        <table class="endpoints"><thead><tr><th>Function</th><th>Location</th><th class="num">SQL</th><th class="num">SQL time</th></tr></thead><tbody>
+        ${topFns.map((f) => `<tr data-q="${f.first}"><td class="route">${esc(f.fn)}</td><td class="view">${esc(f.file)}:${f.line} ${refIcons(f.file, f.line)}</td><td class="num">${f.q}</td><td class="num">${fmtMs(f.ms)}</td></tr>`).join("")}
+        </tbody></table></div>` : ""}
+      <div class="section">
+        <h3>Statement mix</h3>
+        ${Object.entries(a.ops).map(([o, c]) => `<span class="op ${esc(o)}">${esc(o)}</span> ${c}`).join(" &nbsp; ") || '<span class="muted">none</span>'}
+      </div>`;
+    loadApiSum(d);
+    body.onclick = (e) => {
+      if (e.target.closest("#api-sum-run")) { regenApiSum(d); return; }
+      const t = e.target.closest("[data-q]");
+      if (t) { e.preventDefault(); gotoQuery(+t.dataset.q); return; }
+      if (e.target.closest("[data-dup]")) { e.preventDefault(); state.sqlFilter.dupOnly = true; state.tab = "sql"; renderDetail(); }
+    };
+  }
+
+  // ---------------------------------------------------------------- where the API is defined
+  function definedHTML(d) {
+    const res = d.resolver || {};
+    const v = res.view_loc, u = res.url_loc;
+    if (!v && !u) {
+      if (!res.view) return "";
+      return '<div class="section defined"><h3>Where it\'s defined</h3><div class="muted" style="font-size:13px">This trace was recorded before code locations were added. Call the endpoint again to get links to the view and its URL route.</div></div>';
+    }
+    const row = (label, name, loc) => loc ? `<div class="def-row"><span class="def-label">${label}</span><code>${esc(name)}</code> <span class="muted mono">${esc(loc[0])}:${loc[1]}</span> ${refIcons(loc[0], loc[1])}</div>` : "";
+    return `<div class="section defined"><h3>Where it's defined</h3>
+      ${row("View", v && v[2], v)}
+      ${row("URL route", u && u[2], u)}
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- files this API touches
+  function filesHTML(d) {
+    if (!d.calls) return "";
+    const files = new Map();
+    (function walk(n) {
+      for (const c of n.children || []) {
+        if (isProjectFile(c.file)) {
+          const dur = Math.max(0, (c.t1 ?? c.t0) - c.t0);
+          const kids = (c.children || []).reduce((s, k) => s + Math.max(0, (k.t1 ?? k.t0) - k.t0), 0);
+          const f = files.get(c.file) || { file: c.file, line: c.line, t0: c.t0, fns: new Map(), calls: 0, sql: 0, own: 0 };
+          if (!INLINE_RE.test(c.fn)) {
+            f.calls += 1;
+            const fn = f.fns.get(c.fn) || { count: 0, line: c.line };
+            fn.count += 1;
+            f.fns.set(c.fn, fn);
+          }
+          f.sql += (c.q || []).length;
+          f.own += Math.max(0, dur - kids);
+          files.set(c.file, f);
+        }
+        walk(c);
+      }
+    })(d.calls);
+    const u = d.resolver?.url_loc;
+    const list = [...files.values()].sort((x, y) => x.t0 - y.t0);
+    if (u && !files.has(u[0])) list.unshift({ file: u[0], line: u[1], route: true, fns: new Map(), calls: 0, sql: 0, own: 0 });
+    if (!list.length) return "";
+    const fnList = (f) => f.route ? '<span class="muted">URL route definition</span>'
+      : [...f.fns.entries()].map(([name, x]) => `<span class="file-fn">${esc(name)}${x.count > 1 ? `<span class="muted"> ×${x.count}</span>` : ""}${refIcons(f.file, x.line)}</span>`).join("");
+    return `<div class="section"><h3>Files this API touches <span class="muted">· ${list.length} file${list.length === 1 ? "" : "s"} in your project, in the order they were first used</span></h3>
+      <table class="endpoints files-table"><thead><tr><th>File</th><th>Functions that ran</th><th class="num">Calls</th><th class="num">SQL</th><th class="num" title="Time spent in this file's own code, excluding the functions it called">Own time</th></tr></thead><tbody>
+      ${list.map((f) => `<tr><td class="view"><span class="mono">${esc(f.file)}</span> ${refIcons(f.file, f.line)}</td><td>${fnList(f)}</td><td class="num">${f.calls || ""}</td><td class="num">${f.sql || ""}</td><td class="num">${f.route ? "" : fmtMs(f.own)}</td></tr>`).join("")}
+      </tbody></table></div>`;
+  }
+
+  // ---------------------------------------------------------------- things to look at
+  const SEVERITY = { high: "Problem", medium: "Worth a look", info: "Good to know" };
+  const CATEGORY_ORDER = ["Database", "Speed", "Memory", "Safety"];
+
+  function findingsHTML(found) {
+    const d = state.detail;
+    if (!found.length) {
+      return `<div class="section"><h3>Things to look at</h3><div class="muted" style="font-size:13px">Nothing stood out in this request.${
+        d.db_available ? "" : " (Index checks need the backend's PostgreSQL connection.)"}</div></div>`;
+    }
+    const counts = { high: 0, medium: 0, info: 0 };
+    found.forEach((f) => counts[f.severity]++);
+    const groups = CATEGORY_ORDER.map((cat) => [cat, found.filter((f) => f.category === cat)]).filter(([, l]) => l.length);
+    const item = (f) => {
+      const qs = f.queries || [];
+      const links = qs.length ? `<div class="finding-links">${qs.slice(0, 8).map((i) => `<a href="#" data-q="${i}" class="chip db">#${i + 1}</a>`).join(" ")}${qs.length > 8 ? ` <span class="muted">+${qs.length - 8} more</span>` : ""}${f.id === "duplicates" ? ' <a href="#" data-dup="1">show all duplicates</a>' : ""}</div>` : "";
+      return `<li class="finding ${f.severity}">
+        <span class="sev ${f.severity}">${SEVERITY[f.severity]}</span>
+        <div class="finding-body"><div class="finding-title">${esc(f.title)}</div><div class="finding-detail">${esc(f.detail)}</div>${links}</div>
+      </li>`;
+    };
+    return `<div class="section"><h3>Things to look at
+        <span class="finding-counts">${counts.high ? `<span class="sev high">${counts.high} problem${counts.high > 1 ? "s" : ""}</span>` : ""}${counts.medium ? `<span class="sev medium">${counts.medium} worth a look</span>` : ""}${counts.info ? `<span class="sev info">${counts.info} good to know</span>` : ""}</span></h3>
+      ${groups.map(([cat, list]) => `<div class="finding-group"><div class="fs-label">${cat}</div><ul class="finding-list">${list.map(item).join("")}</ul></div>`).join("")}
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- run all AI (only what's missing)
+  const RUNALL = [["api", "API summary"], ["tables", "Tables"], ["functions", "Functions"], ["walk", "Walkthrough"]];
+  const RUNALL_MARK = { done: "✓", running: "", skip: "–", error: "!", na: "–" };
+  function runAllStatusHTML(d) {
+    const r = state.runAll[d.id];
+    if (!r) return "";
+    return RUNALL.map(([k, label]) => {
+      const st = r[k] || "na";
+      const tip = { done: "written", running: "writing…", skip: "already written", error: r.errors?.[k] || "failed", na: "not available for this request" }[st];
+      return `<span class="ra ra-${st}" title="${esc(label)}: ${esc(tip)}">${st === "running" ? '<span class="spinner-inline"></span>' : RUNALL_MARK[st]} ${esc(label)}</span>`;
+    }).join("");
+  }
+  function paintRunAll(d) {
+    if (state.detail?.id !== d.id) return;
+    const box = $("#runall-status"), btn = $("#runall-btn");
+    if (box) box.innerHTML = runAllStatusHTML(d);
+    if (btn) btn.disabled = Object.values(state.runAll[d.id] || {}).includes("running");
+  }
+
+  async function runAllAI(d) {
+    const r = state.runAll[d.id] = { api: "running", tables: "running", functions: "running", walk: "running", errors: {} };
+    paintRunAll(d);
+    // What's already written: fetch each status (cheap), then write only the missing ones, all at once.
+    const [apiSt, tblSt, fnSt, walkSt] = await Promise.all([
+      api("/api/endpoint-summary?" + apiQuery(d)).catch(() => null),
+      api(`/api/requests/${d.id}/table-summaries`).catch(() => null),
+      d.calls ? api(`/api/requests/${d.id}/ai`).catch(() => null) : null,
+      d.calls ? api(`/api/requests/${d.id}/walkthrough`).catch(() => null) : null,
+    ]);
+    if (apiSt) state.apiSum[apiKeyOf(d)] = apiSt;
+    if (tblSt) state.tableSum[d.id] = tblSt;
+    if (fnSt) state.ai[d.id] = fnSt;
+    if (walkSt) state.walk[d.id] = walkSt;
+    const jobs = [];
+    const job = (key, missing, run, failed) => {
+      if (missing === null) { r[key] = "na"; return; }
+      if (!missing) { r[key] = "skip"; return; }
+      jobs.push(run().then(() => {
+        const err = failed();
+        r[key] = err ? "error" : "done";
+        if (err) r.errors[key] = err;
+      }, (e) => { r[key] = "error"; r.errors[key] = e.message; }).finally(() => paintRunAll(d)));
+    };
+    job("api", !d.calls ? null : !apiSt ? true : apiSt.generating ? false : !apiSt.summary || !!apiSt.stale,
+      () => regenApiSum(d), () => state.apiSum[apiKeyOf(d)]?.error);
+    const tblMissing = tblSt && Object.values(tblSt.summaries || {}).some((v) => !v);
+    job("tables", !tblSt || !Object.keys(tblSt.summaries || {}).length ? null : tblMissing,
+      () => regenTableSums(d), () => state.tableSum[d.id]?.error);
+    job("functions", !fnSt || !fnSt.has_project_root ? null : fnSt.pending_functions > 0,
+      () => runAI(d.id), () => state.ai[d.id]?.error);
+    job("walk", !walkSt || !walkSt.lines_recorded ? null : walkSt.generating ? false : !walkSt.walkthrough,
+      () => runWalk(d), () => state.walk[d.id]?.error);
+    paintRunAll(d);
+    await Promise.all(jobs);
+    if (state.detail?.id === d.id && ["tree", "flow", "walk", "tables"].includes(state.tab)) renderTab();
+    const failed = RUNALL.filter(([k]) => r[k] === "error").map(([, l]) => l);
+    const wrote = RUNALL.filter(([k]) => r[k] === "done").length;
+    toast(failed.length ? `Couldn't write: ${failed.join(", ")}. Hover the ! for why.` : wrote ? `Done: wrote ${wrote} AI summar${wrote === 1 ? "y" : "ies"}.` : "Everything was already written.", failed.length > 0);
+  }
+
+  // ---------------------------------------------------------------- API (endpoint) summary
+  const apiKeyOf = (d) => [d.app, d.request.method, d.resolver?.route || d.request.path].join("|");
+  const apiSumState = (d) => state.apiSum[apiKeyOf(d)];
+  const apiQuery = (d) => qs({ app: d.app, method: d.request.method, route: d.resolver?.route || d.request.path });
+
+  async function loadApiSum(d, force) {
+    const key = apiKeyOf(d);
+    if (state.apiSum[key] && !force) return;
+    try { state.apiSum[key] = await api("/api/endpoint-summary?" + apiQuery(d)); }
+    catch (e) { state.apiSum[key] = { loadError: e.message }; }
+    paintApiSum(d);
+  }
+
+  function paintApiSum(d) {
+    const box = document.getElementById("api-sum");
+    if (box && state.detail?.id === d.id) box.innerHTML = apiSumHTML(apiSumState(d));
+  }
+
+  async function regenApiSum(d) {
+    const key = apiKeyOf(d);
+    state.apiSum[key] = { ...(state.apiSum[key] || {}), generating: true, error: null };
+    paintApiSum(d);
+    try {
+      state.apiSum[key] = await api("/api/endpoint-summary?" + apiQuery(d), { method: "POST" });
+    } catch (e) {
+      state.apiSum[key] = { ...(state.apiSum[key] || {}), generating: false, error: e.message };
+    }
+    paintApiSum(d);
+  }
+
+  function apiSumHTML(st) {
+    const title = '<h3>What this API does <span class="chip ai">AI</span></h3>';
+    const d = state.detail;
+    if (!st) return title + '<div class="muted">Loading…</div>';
+    if (st.loadError) return title + `<div class="error-box">${esc(st.loadError)}</div>`;
+    if (st.generating) return title + `<div class="spinner" style="padding:4px 0">Claude Code (${esc(modelName(st.model))}) is writing a summary of this endpoint… this can take a minute or two.</div>`;
+    const err = st.error ? `<div class="error-box" style="margin-bottom:8px">${esc(st.error)}</div>` : "";
+    const sum = st.summary;
+    if (sum) {
+      const upgrading = st.upgrading || (st.stale && st.generating)
+        ? `<div class="note" style="margin-bottom:8px"><span class="spinner-inline"></span>Rewriting this summary in business terms in the background… it updates here by itself.</div>` : "";
+      const business = sum.business ? `<div class="api-biz">
+          ${sum.used_when ? `<div class="api-biz-when"><span class="fs-label">When it's called</span> ${md(sum.used_when)}</div>` : ""}
+          <div class="fs-label">Why the app calls this</div>
+          <p class="api-sum-text">${md(sum.business)}</p>
+        </div>
+        <div class="fs-label" style="margin-top:4px">How it works</div>` : "";
+      return title + err + upgrading + business + `<p class="api-sum-text${sum.business ? " api-tech" : ""}">${md(sum.summary)}</p>
+        ${sum.steps && sum.steps.length ? `<div class="fs-label">Flow</div><ol class="api-sum-steps">${sum.steps.map((x) => `<li>${md(unnumber(x))}</li>`).join("")}</ol>` : ""}
+        <div class="ai-meta">Written by Claude Code (${esc(modelName(st.model))}) from your source code, once for this endpoint. It can be wrong, so check the code for anything important.
+          <button id="api-sum-run" class="ghost" title="Write it again, e.g. after the code changed">Regenerate</button></div>`;
+    }
+    if (!d.calls) return title + '<div class="note">Call tracing was off for this request, so there is nothing to summarize.</div>';
+    if (!st.cli_installed) return title + '<div class="note">Summaries are written by Claude Code, but the <code>claude</code> CLI wasn\'t found.</div>';
+    if (st.cli_logged_in === false) return title + '<div class="note">Claude Code isn\'t signed in. Run <code>~/.local/bin/claude auth login</code> in a terminal, then click Generate.</div><div class="toolbar" style="margin:8px 0 0"><button id="api-sum-run">Generate</button></div>';
+    return title + err + `<div class="toolbar" style="margin:0"><span class="muted" style="font-size:13px">${st.error ? "The automatic summary failed." : "No summary for this endpoint yet. It's written automatically the first time an endpoint is traced."}</span>
+      <button id="api-sum-run">${st.error ? "Try again" : "Generate now"}</button></div>`;
+  }
+
+  function collapseFlat(root) {
+    // Aggregate own queries per function across the whole tree.
+    const map = new Map();
+    const qs_ = state.detail.queries;
+    (function walk(n) {
+      for (const c of n.children || []) {
+        if (c.q && c.q.length) {
+          const key = c.fn + "|" + c.file;
+          const e = map.get(key) || { fn: c.fn, file: c.file, line: c.line, q: 0, ms: 0, first: c.q[0] };
+          e.q += c.q.length;
+          e.ms += c.q.reduce((s, i) => s + (qs_[i]?.ms || 0), 0);
+          map.set(key, e);
+        }
+        walk(c);
+      }
+    })(root || { children: [] });
+    return [...map.values()];
+  }
+
+  // ---------------------------------------------------------------- SQL tab
+  function renderSQL(body) {
+    const d = state.detail, a = d.analysis, f = state.sqlFilter;
+    const dupSet = new Set(a.duplicates.flat());
+    const slowSet = new Set(a.slow);
+    const maxMs = Math.max(...d.queries.map((q) => q.ms), 0.001);
+    let rows = d.queries.filter((q) =>
+      (!f.op || q.op === f.op) && (!f.slowOnly || slowSet.has(q.i)) && (!f.dupOnly || dupSet.has(q.i)) &&
+      (!f.text || (q.full || q.sql).toLowerCase().includes(f.text.toLowerCase())));
+    if (f.sort === "duration") rows = [...rows].sort((x, y) => y.ms - x.ms);
+    const ops = Object.keys(a.ops);
+    const back = state.returnTo && state.returnTo.id === d.id
+      ? `<div class="back-bar"><button id="sql-back" class="primary">← Back to ${esc(TAB_NAMES[state.returnTo.tab] || state.returnTo.tab)}</button><span class="muted">You jumped here from query #${state.returnTo.q + 1}.</span></div>` : "";
+    body.innerHTML = `${back}
+      <div class="toolbar">
+        <input type="search" id="sql-text" placeholder="Search SQL…" value="${esc(f.text)}">
+        <select id="sql-op"><option value="">All types</option>${ops.map((o) => `<option ${o === f.op ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>
+        <select id="sql-sort"><option value="order">In execution order</option><option value="duration" ${f.sort === "duration" ? "selected" : ""}>Slowest first</option></select>
+        <label><input type="checkbox" id="sql-slow" ${f.slowOnly ? "checked" : ""}> slow only</label>
+        <label><input type="checkbox" id="sql-dup" ${f.dupOnly ? "checked" : ""}> duplicates only</label>
+        <span class="muted">${rows.length} of ${d.queries.length}</span>
+      </div>
+      <div id="sql-rows">${rows.map((q) => sqlRowHTML(q, maxMs, dupSet, slowSet)).join("") || '<div class="note">No statements match.</div>'}</div>`;
+    hydratePlans(body);
+    const rerender = () => renderSQL(body);
+    $("#sql-text").oninput = (e) => { f.text = e.target.value; clearTimeout(rerender.t); rerender.t = setTimeout(() => { rerender(); const el = $("#sql-text"); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }, 250); };
+    $("#sql-op").onchange = (e) => { f.op = e.target.value; rerender(); };
+    $("#sql-sort").onchange = (e) => { f.sort = e.target.value; rerender(); };
+    $("#sql-slow").onchange = (e) => { f.slowOnly = e.target.checked; rerender(); };
+    $("#sql-dup").onchange = (e) => { f.dupOnly = e.target.checked; rerender(); };
+    body.onclick = (e) => {
+      if (e.target.closest("#sql-back")) { goBack(); return; }
+      const btn = e.target.closest("button[data-explain]");
+      if (btn) { runExplain(+btn.dataset.explain, btn.dataset.analyze === "1"); return; }
+      const sum = e.target.closest(".sql-summary");
+      if (sum) {
+        const i = +sum.parentElement.dataset.i;
+        state.open.has(i) ? state.open.delete(i) : state.open.add(i);
+        const row = sum.parentElement;
+        row.outerHTML = sqlRowHTML(d.queries[i], maxMs, dupSet, slowSet);
+        hydratePlans(body);
+      }
+    };
+  }
+
+  function sqlRowHTML(q, maxMs, dupSet, slowSet) {
+    const open = state.open.has(q.i);
+    const origin = q.stack && q.stack[0];
+    const cls = slowSet.has(q.i) ? "slow" : dupSet.has(q.i) ? "dup" : "";
+    const explained = state.detail.explained[q.i];
+    return `<div class="sql-row ${cls}" id="q-${q.i}" data-i="${q.i}">
+      <div class="sql-summary">
+        <span class="idx">#${q.i + 1}</span>
+        <span class="op ${esc(q.op)}">${esc(q.op)}</span>
+        <span class="text" title="${esc(q.sql)}">${esc(shortSQL(q.sql))}</span>
+        <span class="dur">${fmtMs(q.ms)}<span class="bar"><i style="width:${(q.ms / maxMs) * 100}%"></i></span></span>
+        <span class="sql-sub">
+          ${origin ? `<span>from <b>${esc(origin[2])}</b> ${esc(origin[0])}:${origin[1]} ${refIcons(origin[0], origin[1])}</span>` : '<span>from framework code</span>'}
+          ${q.tables.length ? `<span>${q.tables.map((t) => `<span class="chip db">${esc(t)}</span>`).join(" ")}</span>` : ""}
+          ${q.rows != null && q.rows >= 0 ? `<span>${q.rows} row${q.rows === 1 ? "" : "s"}</span>` : ""}
+          <span>at ${fmtMs(q.t0)}</span>
+          ${dupSet.has(q.i) ? '<span class="chip warn">duplicate</span>' : ""}
+          ${q.error ? `<span class="chip bad">${esc(q.error)}</span>` : ""}
+        </span>
+      </div>
+      ${open ? `<div class="sql-detail">
+        <pre class="sql">${highlightSQL(formatSQL(q.full || q.sql))}</pre>
+        ${resultHTML(q)}
+        ${!q.full && q.params ? `<dl class="kv"><dt>Parameters</dt><dd class="mono">${esc(q.params)}</dd></dl>` : ""}
+        ${q.stack && q.stack.length ? `<div><div class="muted" style="font-size:12px;margin-bottom:4px">Called from (innermost first)</div><ol class="stack">${q.stack.map((s) => `<li>${esc(s[2])} <span class="muted">${esc(s[0])}:${s[1]}</span> ${refIcons(s[0], s[1])}</li>`).join("")}</ol></div>` : ""}
+        <div class="toolbar" style="margin:0">
+          <button data-explain="${q.i}">EXPLAIN</button>
+          ${q.op === "SELECT" ? `<button data-explain="${q.i}" data-analyze="1" title="Runs the SELECT for real inside a read-only transaction to get actual timings">EXPLAIN ANALYZE</button>` : ""}
+          <span class="muted" style="font-size:12px">Plans are computed now, against the current data in the database.</span>
+        </div>
+        <div id="plan-${q.i}" data-cached="${explained && !explained.error ? (explained.analyze ? "a" : "e") : ""}"></div>
+      </div>` : ""}
+    </div>`;
+  }
+
+  function resultHTML(q) {
+    const r = q.result;
+    if (!r) {
+      if (q.op !== "SELECT" && !/\bRETURNING\b/i.test(q.sql || "")) return "";
+      return '<div class="result"><div class="result-head">Returned rows</div><div class="note">No rows were read back by the code' + (q.rows === 0 ? " (the query matched 0 rows)." : ".") + '</div></div>';
+    }
+    const total = q.rows != null && q.rows >= 0 ? Math.max(q.rows, r.fetched) : r.fetched;
+    const cell = (v) => v === null ? '<span class="null">NULL</span>' : typeof v === "boolean" ? `<span class="bool">${v}</span>` : esc(v);
+    const head = r.columns.length ? r.columns : (r.rows[0] || []).map((_, i) => "col " + (i + 1));
+    return `<div class="result">
+      <div class="result-head">Returned rows <span class="muted">· showing ${r.rows.length} of ${total.toLocaleString()}${r.fetched < total ? ` (the code read ${r.fetched.toLocaleString()})` : ""}${r.masked && r.masked.length ? " · sensitive columns masked" : ""}</span></div>
+      ${r.rows.length ? `<div class="result-scroll"><table class="result-table">
+        <thead><tr>${head.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+        <tbody>${r.rows.map((row) => `<tr>${row.map((v) => `<td title="${esc(v === null ? "NULL" : String(v))}">${cell(v)}</td>`).join("")}</tr>`).join("")}</tbody>
+      </table></div>` : '<div class="note">The query returned no rows.</div>'}
+    </div>`;
+  }
+
+  function hydratePlans(root) {
+    // Show plans that were already computed (they're cached on the server, so this is instant).
+    root.querySelectorAll("[data-cached]").forEach((el) => {
+      const kind = el.dataset.cached;
+      el.removeAttribute("data-cached");
+      if (kind) runExplain(+el.id.slice(5), kind === "a");
+    });
+  }
+
+  async function runExplain(i, analyze) {
+    const box = document.getElementById("plan-" + i);
+    if (!box) return;
+    box.innerHTML = `<div class="spinner">${analyze ? "Running EXPLAIN ANALYZE" : "Running EXPLAIN"}…</div>`;
+    try {
+      const r = await api(`/api/requests/${state.detail.id}/explain/${i}?analyze=${analyze ? 1 : 0}`);
+      if (r.error) { box.innerHTML = `<div class="error-box">${esc(r.error)}</div>`; return; }
+      state.detail.explained[i] = { error: null, analyze };
+      box.innerHTML = planHTML(r.plan, analyze);
+    } catch (e) {
+      box.innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+    }
+  }
+
+  function planHTML(plan, analyze) {
+    const root = Array.isArray(plan) ? plan[0] : plan;
+    const used = [], seq = [];
+    function node(n) {
+      const type = n["Node Type"];
+      if (n["Index Name"]) used.push(`${n["Index Name"]} on ${n["Relation Name"] || "?"}`);
+      if (type === "Seq Scan") seq.push(n["Relation Name"]);
+      const cls = type === "Seq Scan" ? "seq" : n["Index Name"] ? "idx" : "";
+      const facts = [
+        n["Relation Name"] && `on ${n["Relation Name"]}${n.Alias && n.Alias !== n["Relation Name"] ? " " + n.Alias : ""}`,
+        n["Index Name"] && `using ${n["Index Name"]}`,
+        `cost ${n["Total Cost"]}`, `rows≈${n["Plan Rows"]}`,
+        analyze && n["Actual Total Time"] != null && `actual ${n["Actual Total Time"]} ms × ${n["Actual Loops"]} loop(s), ${n["Actual Rows"]} rows`,
+      ].filter(Boolean).join(" · ");
+      const cond = n["Index Cond"] || n["Filter"] || n["Hash Cond"] || n["Join Filter"] || n["Recheck Cond"] || n["Merge Cond"];
+      return `<div class="plan-node"><span class="type ${cls}">${esc(type)}</span> <span class="facts">${esc(facts)}</span>
+        ${cond ? `<div class="facts">↳ ${esc(cond)}</div>` : ""}
+        ${(n.Plans || []).map(node).join("")}</div>`;
+    }
+    const tree = node(root.Plan);
+    const summary = [
+      used.length ? `<span class="chip ok">index used: ${esc(used.join(", "))}</span>` : '<span class="chip">no index used</span>',
+      seq.length ? `<span class="chip warn">sequential scan on ${esc(seq.join(", "))}</span>` : "",
+      analyze && root["Execution Time"] != null ? `<span class="chip">execution ${root["Execution Time"]} ms · planning ${root["Planning Time"]} ms</span>` : "",
+    ].join(" ");
+    return `<div class="toolbar" style="margin:0 0 6px">${summary}</div><div class="plan">${tree}</div>`;
+  }
+
+  // ---------------------------------------------------------------- tables tab
+  async function renderTables(body) {
+    const d = state.detail;
+    if (!d.analysis.tables.length) { body.innerHTML = '<div class="note">No SQL ran for this request.</div>'; return; }
+    const cached = state.tablesCache[d.id];
+    if (!cached) {
+      body.innerHTML = `<div class="spinner">Running EXPLAIN on ${d.queries.length} statements and reading index definitions…</div>`;
+      try {
+        state.tablesCache[d.id] = await api(`/api/requests/${d.id}/tables`);
+      } catch (e) {
+        body.innerHTML = `<div class="error-box">${esc(e.message)}</div>`;
+        return;
+      }
+      if (state.tab !== "tables" || state.detail?.id !== d.id) return;
+      // Plans are now cached server-side; refresh analysis so the SQL tab shows them too.
+      api(`/api/requests/${d.id}`).then((fresh) => { if (state.detail?.id === d.id) { state.detail.explained = fresh.explained; state.detail.queries = fresh.queries; } });
+    }
+    const t = state.tablesCache[d.id];
+    const qByIdx = Object.fromEntries(t.queries.map((q) => [q.i, q]));
+    body.innerHTML = `
+      ${t.index_error ? `<div class="error-box" style="margin-bottom:12px">Index details unavailable: ${esc(t.index_error)}</div>` : ""}
+      ${t.explain_errors && t.explain_errors.length ? `<div class="note" style="margin-bottom:12px">Some statements couldn't be explained: ${t.explain_errors.map(esc).join("; ")}</div>` : ""}
+      <div class="table-cards">${t.tables.map((tb) => {
+        const used = new Set(tb.indexes_used);
+        return `<div class="section table-card">
+          <h4>${esc(tb.table)}
+            ${Object.entries(tb.ops).map(([o, c]) => `<span class="op ${esc(o)}">${esc(o)} ×${c}</span>`).join(" ")}
+            <span class="muted" style="font:12px var(--sans)">${tb.count} statement${tb.count > 1 ? "s" : ""} · ${fmtMs(tb.ms)}${tb.estimated_rows != null && tb.estimated_rows >= 0 ? ` · ~${Number(tb.estimated_rows).toLocaleString()} rows in table` : ""}</span>
+            ${tb.seq_scans ? `<span class="chip warn">${tb.seq_scans} sequential scan${tb.seq_scans > 1 ? "s" : ""}</span>` : ""}
+          </h4>
+          <div class="tbl-sum" data-table="${esc(tb.table)}">${tableSumHTML(d, tb.table)}</div>
+          <div class="toolbar" style="margin:8px 0 0">${tb.queries.slice(0, 40).map((i) => `<a href="#" data-q="${i}" class="chip" title="${esc((qByIdx[i]?.indexes_used || []).join(", ") || "no index")}">#${i + 1}</a>`).join("")}${tb.queries.length > 40 ? `<span class="muted">+${tb.queries.length - 40} more</span>` : ""}</div>
+          ${tb.indexes && tb.indexes.length ? `<ul class="index-list">${tb.indexes.map((ix) => `<li class="${used.has(ix.name) ? "used" : ""}">
+              ${used.has(ix.name) ? '<span class="chip ok">used here</span>' : ix.primary ? '<span class="chip">primary</span>' : ix.unique ? '<span class="chip">unique</span>' : '<span class="chip">index</span>'}
+              <span class="def">${esc(ix.definition)}</span>
+              <span class="muted" title="Scans since stats reset">${Number(ix.total_scans).toLocaleString()} scans</span></li>`).join("")}</ul>`
+            : '<div class="note" style="margin-top:8px">No index information.</div>'}
+        </div>`;
+      }).join("")}</div>`;
+    body.onclick = (e) => {
+      if (e.target.closest("[data-tblsum-run]")) { regenTableSums(d); return; }
+      const a = e.target.closest("[data-q]"); if (a) { e.preventDefault(); gotoQuery(+a.dataset.q); }
+    };
+    loadTableSums(d);
+  }
+
+  // ---------------------------------------------------------------- table summaries
+  async function loadTableSums(d, force) {
+    if (state.tableSum[d.id] && !force) return;
+    try { state.tableSum[d.id] = await api(`/api/requests/${d.id}/table-summaries`); }
+    catch (e) { state.tableSum[d.id] = { loadError: e.message, summaries: {} }; }
+    paintTableSums(d);
+  }
+
+  function paintTableSums(d) {
+    if (state.detail?.id !== d.id) return;
+    document.querySelectorAll(".tbl-sum[data-table]").forEach((el) => { el.innerHTML = tableSumHTML(d, el.dataset.table); });
+    if (state.tab === "flow") { const w = document.getElementById("flow-wrap"); if (w && w._nodeKeys) attachFlowTooltips(w, w._nodeKeys); }
+  }
+
+  async function regenTableSums(d) {
+    const st = state.tableSum[d.id] || { summaries: {} };
+    state.tableSum[d.id] = { ...st, generating: Object.keys(st.summaries || {}).filter((t) => !st.summaries[t]), errors: {} };
+    paintTableSums(d);
+    try { state.tableSum[d.id] = await api(`/api/requests/${d.id}/table-summaries`, { method: "POST" }); }
+    catch (e) { state.tableSum[d.id] = { ...st, error: e.message }; }
+    paintTableSums(d);
+  }
+
+  function tableSumHTML(d, table) {
+    const st = state.tableSum[d.id];
+    const label = '<div class="tbl-sum-head">What this table is for <span class="chip ai">AI</span></div>';
+    if (!st) return label + '<div class="muted" style="font-size:12.5px">Loading…</div>';
+    if (st.loadError) return label + `<div class="error-box">${esc(st.loadError)}</div>`;
+    const sum = (st.summaries || {})[table];
+    if (sum) return label + tableSumBody(sum, true, (st.fields || {})[table]);
+    if ((st.generating || []).includes(table)) return label + `<div class="spinner" style="padding:2px 0;font-size:12.5px">Claude Code (${esc(modelName(st.model))}) is writing a summary of this table…</div>`;
+    if ((st.unknown || []).includes(table)) return label + '<div class="note">No Django model was found for this table, so there is nothing to summarize. Restart the backend with tracer run so the tracer can read your models.</div>';
+    const err = (st.errors || {})[table] || st.error;
+    if (err) return label + `<div class="error-box" style="margin-bottom:6px">${esc(err)}</div><button data-tblsum-run>Try again</button>`;
+    return label + '<div class="toolbar" style="margin:0"><span class="muted" style="font-size:12.5px">No summary yet. Tables are summarized automatically the first time they show up in a trace.</span><button data-tblsum-run>Generate now</button></div>';
+  }
+
+  function tableSumBody(sum, withColumns, facts) {
+    const list = (items) => items && items.length ? `<ul>${items.map((x) => `<li>${md(unnumber(x))}</li>`).join("")}</ul>` : "";
+    const part = (lbl, html) => html ? `<div class="fs-part"><div class="fs-label">${lbl}</div>${html}</div>` : "";
+    const cols = sum.columns || [];
+    return `<div class="fs">
+      <div class="fs-purpose">${md(sum.purpose || "")}</div>
+      ${sum.row ? `<div class="fs-part"><span class="fs-label">One row</span> <span>${md(sum.row)}</span></div>` : ""}
+      ${part("Relationships", list(sum.relationships))}
+      ${part("Business rules", list(sum.rules))}
+      ${withColumns && cols.length ? `<details class="tbl-cols"><summary>All ${cols.length} columns explained</summary>
+        <table class="result-table cols-table"><thead><tr><th>Column</th><th>Type</th><th>Keys</th><th>Meaning</th></tr></thead><tbody>${cols.map((c) => colRowHTML(c, (facts || {})[c.name])).join("")}</tbody></table></details>`
+        : cols.length ? `<div class="fs-part muted">${cols.length} columns explained in the Tables &amp; indexes tab.</div>` : ""}
+    </div>`;
+  }
+
+  // One row of "All N columns explained": name, Django type, PK / FK → table / unique / null labels, meaning.
+  const REL_LABEL = { fk: "FK", o2o: "1:1", m2m: "M2M" };
+  const REL_TITLE = { fk: "Foreign key", o2o: "One-to-one key", m2m: "Many-to-many (through a join table)" };
+  function colRowHTML(c, f) {
+    const labels = [];
+    if (f && f.pk) labels.push('<span class="col-tag pk" title="Primary key">PK</span>');
+    if (f && f.rel) labels.push(`<span class="col-tag fk" title="${REL_TITLE[f.rel]} to ${esc(f.related_table || "?")}">${REL_LABEL[f.rel]} → <span class="mono">${esc(f.related_table || "?")}</span></span>`);
+    if (f && f.unique) labels.push('<span class="col-tag" title="Values must be unique">unique</span>');
+    if (f && f.null) labels.push('<span class="col-tag muted-tag" title="Can be NULL">null</span>');
+    return `<tr><td class="mono">${esc(c.name)}</td><td class="col-type">${f ? esc(f.type || "") : '<span class="muted">?</span>'}</td><td class="col-keys">${labels.join(" ")}</td><td>${md(c.meaning)}</td></tr>`;
+  }
+
+  // ---------------------------------------------------------------- flowchart
+  let mermaidReady = false;
+  function initMermaid() {
+    if (mermaidReady || !window.mermaid) return !!window.mermaid;
+    const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default", maxTextSize: 500000, maxEdges: 3000, flowchart: { htmlLabels: true, curve: "basis" } });
+    mermaidReady = true;
+    return true;
+  }
+  const mm = (s) => String(s).replace(/"/g, "#quot;").replace(/</g, "#lt;").replace(/>/g, "#gt;");
+
+  function buildFlow(d, depthLimit, showTables) {
+    const items = collapse(d.calls || { children: [] });
+    const lines = ["flowchart TD"];
+    const req = d.request, route = d.resolver?.route || req.path;
+    lines.push(`R(["${mm(req.method + " " + route)}<br/><small>${mm(fmtMs(d.duration_ms))} · ${d.query_count} SQL</small>"])`);
+    lines.push("class R req");
+    let n = 0;
+    const nodeKeys = {};
+    const nodeLocs = {};
+    const tableIds = new Map();
+    const MAX = 220;
+    let truncated = false;
+    function tableNode(t) {
+      if (!tableIds.has(t)) {
+        const id = "T" + tableIds.size;
+        tableIds.set(t, id);
+        nodeKeys[id] = "table:" + t;
+        lines.push(`${id}[("${mm(t)}")]`);
+        lines.push(`class ${id} tbl`);
+      }
+      return tableIds.get(t);
+    }
+    function walk(list, parent, depth) {
+      list.forEach((m, idx) => {
+        if (n >= MAX) { truncated = true; return; }
+        const id = "N" + (++n);
+        const sq = subtreeQueries(m);
+        const label = `<b>${mm(m.fn)}</b>${m.count > 1 ? " ×" + m.count : ""}${isProjectFile(m.file) ? " <span class='fl-icons'>⬜⬜</span>" : ""}<br/><small>${mm(m.file)}:${m.line} · ${mm(fmtMs(m.ms))}${sq ? " · " + sq + " SQL" : ""}</small>`;
+        nodeKeys[id] = m.fn + "|" + m.file;
+        nodeLocs[id] = [m.file, m.line];
+        lines.push(`${id}["${label}"]`);
+        lines.push(`${parent} -->|${idx + 1}| ${id}`);
+        if (m.q.length) lines.push(`class ${id} dbfn`);
+        if (showTables && m.q.length) {
+          const groups = new Map();
+          for (const i of m.q) {
+            const q = d.queries[i];
+            for (const t of q.tables.length ? q.tables : []) {
+              const k = t + "|" + q.op;
+              groups.set(k, (groups.get(k) || 0) + 1);
+            }
+          }
+          for (const [k, c] of groups) {
+            const [t, op] = k.split("|");
+            lines.push(`${id} -.->|"${mm(op)}${c > 1 ? " ×" + c : ""}"| ${tableNode(t)}`);
+          }
+        }
+        if (m.children.length) {
+          if (depth < depthLimit) walk(m.children, id, depth + 1);
+          else {
+            const more = "M" + n;
+            lines.push(`${more}["… ${m.children.length} more call${m.children.length > 1 ? "s" : ""}"]`);
+            lines.push(`${id} --> ${more}`);
+            lines.push(`class ${more} more`);
+          }
+        }
+      });
+    }
+    walk(items, "R", 1);
+    if (!items.length) {
+      lines.push(`E["No project functions ran<br/><small>(the view may be entirely framework code)</small>"]`, "R --> E");
+      if (showTables) {
+        const groups = new Map();
+        for (const q of d.queries) for (const t of q.tables) groups.set(t + "|" + q.op, (groups.get(t + "|" + q.op) || 0) + 1);
+        for (const [k, c] of groups) { const [t, op] = k.split("|"); lines.push(`R -.->|"${mm(op)}${c > 1 ? " ×" + c : ""}"| ${tableNode(t)}`); }
+      }
+    }
+    lines.push("classDef req fill:#3b5bdb,color:#fff,stroke:#3b5bdb");
+    lines.push("classDef dbfn stroke:#7048e8,stroke-width:2px");
+    lines.push("classDef tbl fill:#efe9ff,stroke:#7048e8,color:#3d2a8a");
+    lines.push("classDef more fill:transparent,stroke-dasharray:4 3,color:#888");
+    return { text: lines.join("\n"), truncated, nodeKeys, nodeLocs };
+  }
+
+  async function renderFlow(body) {
+    const d = state.detail;
+    if (!d.calls) { body.innerHTML = '<div class="note">Call tracing was turned off (<code>--no-calls</code>), so there is no flowchart for this request.</div>'; return; }
+    const f = state.flow;
+    body.innerHTML = `
+      <div class="toolbar">
+        <label>Depth <input type="range" id="flow-depth" min="1" max="15" value="${f.depth}"> <span id="flow-depth-v">${f.depth}</span></label>
+        <label><input type="checkbox" id="flow-tables" ${f.tables ? "checked" : ""}> show tables</label>
+        <button id="zoom-out">−</button><button id="zoom-reset">${Math.round(f.zoom * 100)}%</button><button id="zoom-in">+</button>
+        <button id="flow-copy" title="Copy the Mermaid source">Copy Mermaid</button>
+        <span id="flow-ai"></span>
+        <button id="flow-expand" class="icon-btn" title="Expand to full window" aria-label="Expand flowchart"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg> Expand</button>
+        <div class="legend"><span style="--sw:#3b5bdb">request</span><span style="--sw:#7048e8">function that ran SQL</span><span style="--sw:#efe9ff">table</span></div>
+      </div>
+      <div class="flow-wrap" id="flow-wrap"><div class="spinner">Drawing…</div></div>
+      <p class="muted" style="font-size:12px">Hover a box to see what the function does. Only functions in your project are shown (Django, DRF and other libraries are skipped). Repeated calls to the same function are merged (×N); numbers on arrows give the call order.</p>`;
+    const { text, truncated, nodeKeys, nodeLocs } = buildFlow(d, f.depth, f.tables);
+    const wrap = $("#flow-wrap");
+    $("#flow-depth").oninput = (e) => { $("#flow-depth-v").textContent = e.target.value; };
+    $("#flow-depth").onchange = (e) => { f.depth = +e.target.value; renderFlow(body); };
+    $("#flow-tables").onchange = (e) => { f.tables = e.target.checked; renderFlow(body); };
+    const applyZoom = () => { const svg = wrap.querySelector("svg"); if (svg) svg.style.transform = `scale(${f.zoom})`; $("#zoom-reset").textContent = Math.round(f.zoom * 100) + "%"; };
+    $("#zoom-in").onclick = () => { f.zoom = Math.min(3, f.zoom + 0.2); applyZoom(); };
+    $("#zoom-out").onclick = () => { f.zoom = Math.max(0.2, f.zoom - 0.2); applyZoom(); };
+    $("#zoom-reset").onclick = () => { f.zoom = 1; applyZoom(); };
+    $("#flow-expand").onclick = () => openFlowOverlay(text, truncated, nodeKeys, nodeLocs);
+    const ai = state.ai[d.id];
+    const flowAi = $("#flow-ai");
+    if (ai && ai.running) flowAi.innerHTML = '<span class="muted" style="font-size:12px">Summarizing…</span>';
+    else if (ai && ai.error) flowAi.innerHTML = `<span class="chip bad" title="${esc(ai.error)}">Summaries failed: see Call tree</span>`;
+    else if (ai && ai.pending_functions && ai.cli_installed && ai.has_project_root) flowAi.innerHTML = `<button id="flow-ai-run" title="Function breakdowns shown when you hover a box">Summarize ${plural(ai.pending_functions, "function")}</button>`;
+    flowAi.onclick = (e) => { if (e.target.closest("#flow-ai-run")) runAI(d.id); };
+    if (!ai) {
+      api(`/api/requests/${d.id}/ai`).then((r) => {
+        state.ai[d.id] = r;
+        if (state.tab === "flow" && state.detail?.id === d.id) renderFlow(body);
+      }).catch(() => {});
+    }
+    loadTableSums(d);
+    $("#flow-copy").onclick = async () => { try { await navigator.clipboard.writeText(text); $("#flow-copy").textContent = "Copied"; } catch { prompt("Mermaid source", text); } };
+    if (!initMermaid()) {
+      wrap.innerHTML = `<div class="note">The flowchart library couldn't be loaded (no internet?). Mermaid source:</div><pre class="block">${esc(text)}</pre>`;
+      return;
+    }
+    try {
+      const { svg } = await window.mermaid.render("flow-" + Date.now(), text);
+      if (state.tab !== "flow") return;
+      wrap.innerHTML = (truncated ? '<div class="note" style="margin-bottom:8px">Large call tree: showing the first 220 functions. Reduce the depth to see the shape.</div>' : "") + svg;
+      applyZoom();
+      attachFlowTooltips(wrap, nodeKeys);
+      attachFlowIcons(wrap, nodeLocs);
+    } catch (e) {
+      wrap.innerHTML = `<div class="error-box">Couldn't draw the flowchart: ${esc(e.message || e)}</div><pre class="block">${esc(text)}</pre>`;
+    }
+  }
+
+  // ---------------------------------------------------------------- flowchart overlay
+  async function openFlowOverlay(text, truncated, nodeKeys, nodeLocs) {
+    if (!initMermaid()) return;
+    document.querySelector(".flow-overlay")?.remove();
+    const ov = document.createElement("div");
+    ov.className = "flow-overlay";
+    ov.setAttribute("role", "dialog");
+    ov.setAttribute("aria-label", "Flowchart");
+    const d = state.detail;
+    ov.innerHTML = `
+      <div class="flow-overlay-bar">
+        <span class="method ${esc(d.request.method)}">${esc(d.request.method)}</span>
+        <span class="mono">${esc(d.resolver?.route || d.request.path)}</span>
+        <span class="muted" style="font-size:12px">Drag to pan · Ctrl/⌘ + scroll to zoom · Esc to close</span>
+        <span style="margin-left:auto;display:flex;gap:6px">
+          <button data-z="out" aria-label="Zoom out">−</button>
+          <button data-z="pct" title="Reset to 100%">100%</button>
+          <button data-z="in" aria-label="Zoom in">+</button>
+          <button data-z="fit">Fit</button>
+          <button data-z="close" class="primary" aria-label="Close">Close ✕</button>
+        </span>
+      </div>
+      ${truncated ? '<div class="note" style="margin:8px 16px 0">Large call tree: showing the first 220 functions. Reduce the depth to see the shape.</div>' : ""}
+      <div class="flow-overlay-body"><div class="spinner" style="padding:20px">Drawing…</div></div>`;
+    document.body.appendChild(ov);
+    const body = ov.querySelector(".flow-overlay-body");
+    let svg, natW = 0, natH = 0, zoom = 1;
+    const apply = () => {
+      if (!svg) return;
+      svg.style.width = natW * zoom + "px";
+      svg.style.height = natH * zoom + "px";
+      ov.querySelector('[data-z="pct"]').textContent = Math.round(zoom * 100) + "%";
+    };
+    const fit = () => {
+      const pad = 48;
+      zoom = Math.max(0.1, Math.min(3, (body.clientWidth - pad) / natW, (body.clientHeight - pad) / natH));
+      apply();
+    };
+    const setZoom = (z, cx, cy) => {
+      // Keep the point under the cursor (or the centre) still while zooming.
+      const rect = body.getBoundingClientRect();
+      const px = cx ?? rect.width / 2, py = cy ?? rect.height / 2;
+      const fx = (body.scrollLeft + px) / zoom, fy = (body.scrollTop + py) / zoom;
+      zoom = Math.max(0.1, Math.min(4, z));
+      apply();
+      body.scrollLeft = fx * zoom - px;
+      body.scrollTop = fy * zoom - py;
+    };
+    const close = () => { hideFlowTip(); ov.remove(); document.removeEventListener("keydown", onKey); };
+    const onKey = (e) => {
+      if (e.key === "Escape") close();
+      else if (e.key === "+" || e.key === "=") setZoom(zoom * 1.2);
+      else if (e.key === "-") setZoom(zoom / 1.2);
+    };
+    document.addEventListener("keydown", onKey);
+    ov.querySelector(".flow-overlay-bar").onclick = (e) => {
+      const z = e.target.closest("[data-z]")?.dataset.z;
+      if (z === "close") close();
+      else if (z === "in") setZoom(zoom * 1.2);
+      else if (z === "out") setZoom(zoom / 1.2);
+      else if (z === "pct") setZoom(1);
+      else if (z === "fit") fit();
+    };
+    body.addEventListener("wheel", (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const rect = body.getBoundingClientRect();
+      setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1), e.clientX - rect.left, e.clientY - rect.top);
+    }, { passive: false });
+    let drag = null;
+    body.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest("[data-vsc],[data-peek]")) return;
+      drag = { x: e.clientX, y: e.clientY, l: body.scrollLeft, t: body.scrollTop };
+      body.setPointerCapture(e.pointerId);
+      body.classList.add("dragging");
+    });
+    body.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      body.scrollLeft = drag.l - (e.clientX - drag.x);
+      body.scrollTop = drag.t - (e.clientY - drag.y);
+    });
+    const endDrag = () => { drag = null; body.classList.remove("dragging"); };
+    body.addEventListener("pointerup", endDrag);
+    body.addEventListener("pointercancel", endDrag);
+    try {
+      const out = await window.mermaid.render("flow-full-" + Date.now(), text);
+      if (!ov.isConnected) return;
+      body.innerHTML = out.svg;
+      svg = body.querySelector("svg");
+      const vb = svg.viewBox && svg.viewBox.baseVal;
+      natW = (vb && vb.width) || svg.getBoundingClientRect().width;
+      natH = (vb && vb.height) || svg.getBoundingClientRect().height;
+      svg.removeAttribute("width");
+      svg.style.maxWidth = "none";
+      fit();
+      attachFlowTooltips(body, nodeKeys || {});
+      attachFlowIcons(body, nodeLocs || {});
+      body.addEventListener("pointerdown", hideFlowTip);
+    } catch (e) {
+      body.innerHTML = `<div class="error-box" style="margin:16px">Couldn't draw the flowchart: ${esc(e.message || e)}</div>`;
+    }
+  }
+
+  // ---------------------------------------------------------------- call tree
+  function renderTree(body) {
+    const d = state.detail;
+    if (!d.calls) { body.innerHTML = '<div class="note">Call tracing was turned off (<code>--no-calls</code>).</div>'; return; }
+    const items = collapse(d.calls);
+    const total = Math.max(d.duration_ms || 1, 1);
+    const ai = state.ai[d.id];
+    const sums = (ai && ai.functions) || {};
+    function nodeHTML(m, depth) {
+      const sum = sums[m.fn + "|" + m.file];
+      const sq = subtreeQueries(m);
+      const leaf = !m.children.length && !m.q.length;
+      const own = m.q.slice(0, 50).map((i) => {
+        const q = d.queries[i];
+        return `<div class="q" data-q="${i}">⛁ #${i + 1} <span class="op ${esc(q.op)}">${esc(q.op)}</span> ${fmtMs(q.ms)} — ${esc(shortSQL(q.sql))}</div>`;
+      }).join("") + (m.q.length > 50 ? `<div class="q muted">… ${m.q.length - 50} more statements</div>` : "");
+      return `<details ${depth < 3 ? "open" : ""} class="${leaf ? "leaf" : ""}">
+        <summary><span class="fn">${esc(m.fn)}</span>${m.count > 1 ? `<span class="chip">×${m.count}</span>` : ""}
+          <span class="t">${fmtMs(m.ms)} (${((m.ms / total) * 100).toFixed(0)}%)</span>
+          ${sq ? `<span class="chip db">${sq} SQL</span>` : ""}
+          <span class="loc">${esc(m.file)}:${m.line}</span> ${refIcons(m.file, m.line)}</summary>
+        ${sum ? `<div class="fn-sum">${fnSumHTML(sum)}</div>` : ""}
+        ${own}${m.children.map((c) => nodeHTML(c, depth + 1)).join("")}
+      </details>`;
+    }
+    const rootOwn = (d.calls.q || []).map((i) => `<div class="q" data-q="${i}" style="margin-left:0">⛁ #${i + 1} ${esc(shortSQL(d.queries[i].sql))} <span class="muted">(framework code, outside your project)</span></div>`).join("");
+    body.innerHTML = `
+      <div class="section ai-box" id="ai-box">${aiBoxHTML(ai)}</div>
+      <div class="toolbar"><button id="tree-expand">Expand all</button><button id="tree-collapse">Collapse all</button>
+        <span class="muted" style="font-size:12px">Project functions only, repeated calls merged. Click a ⛁ line to open that statement.</span></div>
+      <div class="section tree">${rootOwn}${items.map((m) => nodeHTML(m, 0)).join("") || '<span class="muted">No project functions ran.</span>'}</div>`;
+    $("#tree-expand").onclick = () => body.querySelectorAll("details").forEach((x) => (x.open = true));
+    $("#tree-collapse").onclick = () => body.querySelectorAll("details").forEach((x) => (x.open = false));
+    body.onclick = (e) => {
+      if (e.target.closest("#ai-run")) { runAI(d.id); return; }
+      const q = e.target.closest("[data-q]"); if (q) gotoQuery(+q.dataset.q);
+    };
+    if (!ai) {
+      api(`/api/requests/${d.id}/ai`).then((r) => {
+        state.ai[d.id] = r;
+        if (state.tab === "tree" && state.detail?.id === d.id) renderTree(body);
+      }).catch(() => {});
+    }
+  }
+
+  const unnumber = (x) => String(x).replace(/^\s*(?:\d+[.)]|[-•*])\s+/, "");
+  function fnSumHTML(sum) {
+    if (!sum) return "";
+    if (typeof sum === "string") sum = { purpose: sum };
+    const list = (items, tag = "ul") => items && items.length ? `<${tag}>${items.map((x) => `<li>${md(unnumber(x))}</li>`).join("")}</${tag}>` : "";
+    const part = (label, html) => html ? `<div class="fs-part"><div class="fs-label">${label}</div>${html}</div>` : "";
+    return `<div class="fs">
+      ${sum.purpose ? `<div class="fs-purpose">${md(sum.purpose)}</div>` : ""}
+      ${part("Steps", list(sum.steps, "ol"))}
+      ${part("Database", list(sum.database))}
+      ${part("Returns", sum.returns ? `<div>${md(sum.returns)}</div>` : "")}
+      ${part("Notes", list(sum.notes))}
+    </div>`;
+  }
+
+  const modelName = (m) => ({ sonnet: "Sonnet", haiku: "Haiku", opus: "Opus" }[m] || m);
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+
+  function aiBoxHTML(ai) {
+    const title = '<h3>Function summaries <span class="chip ai">AI</span></h3>';
+    if (!ai) return title + '<div class="muted">Loading…</div>';
+    if (ai.running) return title + `<div class="spinner" style="padding:4px 0">Claude Code (${esc(modelName(ai.model))}) is reading ${plural(ai.pending_functions || 0, "function")}… this can take a minute or two.</div>`;
+    const err = ai.error ? `<div class="error-box" style="margin-bottom:8px">${esc(ai.error)}</div>` : "";
+    if (!ai.has_project_root) return title + err + '<div class="note">This trace was recorded before summaries were added. Call the endpoint again to get a trace that can be summarized.</div>';
+    if (!ai.cli_installed) return title + err + '<div class="note">Summaries are written by Claude Code, but the <code>claude</code> CLI wasn\'t found. Install Claude Code, then run <code>claude</code> once to sign in.</div>';
+    const done = ai.total_functions - ai.pending_functions;
+    if (!ai.pending_functions) {
+      return title + err + `<div class="ai-meta">All ${plural(ai.total_functions, "function")} in this request are summarized: the breakdown under each function below, and the tooltip when you hover a box in the Flowchart tab. Written by Claude Code from your source code. They can be wrong, so check the code for anything important.</div>`;
+    }
+    const login = ai.cli_logged_in === false
+      ? '<div class="note" style="margin-bottom:8px">Claude Code isn\'t signed in yet. Run <code>~/.local/bin/claude</code> in a terminal once and sign in with your Claude account.</div>' : "";
+    return title + err + login + `<p class="muted" style="margin:0 0 10px">Get a breakdown of each function (its purpose, steps, database reads and writes, what it returns, and notes), shown under it here and on hover in the Flowchart tab. Written by Claude Code (${esc(modelName(ai.model))}) using your Claude plan, with no API bill.</p>
+      <div class="toolbar" style="margin:0">
+        <button id="ai-run" class="primary">Summarize ${plural(ai.pending_functions, "function")}</button>
+        <span class="muted" style="font-size:12px">Sends their source code to Claude${done > 0 ? ` (${done} already summarized)` : ""}. Counts toward your plan's usage limits. Request data and returned rows are not sent.</span>
+      </div>`;
+  }
+
+  async function runAI(id) {
+    const prev = state.ai[id] || {};
+    state.ai[id] = { ...prev, running: true, error: null };
+    const box = document.getElementById("ai-box");
+    if (box) box.innerHTML = aiBoxHTML(state.ai[id]);
+    let r;
+    try {
+      r = await api(`/api/requests/${id}/ai`, { method: "POST" });
+    } catch (e) {
+      r = { ...prev, error: e.message };
+    }
+    state.ai[id] = r;
+    if (state.detail?.id !== id) return;
+    if (state.tab === "tree") renderTree($("#tab-body"));
+    else if (state.tab === "flow") renderFlow($("#tab-body"));
+  }
+
+  // ---------------------------------------------------------------- flowchart tooltips
+  let flowTip;
+  function attachFlowTooltips(container, nodeKeys) {
+    if (!flowTip) {
+      flowTip = document.createElement("div");
+      flowTip.className = "flow-tip";
+      flowTip.setAttribute("role", "tooltip");
+      document.body.appendChild(flowTip);
+    }
+    container._nodeKeys = nodeKeys;
+    container.querySelectorAll("g.node").forEach((g) => {
+      const m = /(?:^|-)([NT]\d+)-/.exec(g.id || "");
+      const key = m && nodeKeys[m[1]];
+      if (!key) return;
+      if (g.classList.contains("has-tip")) return; // listeners already attached
+      g.classList.add("has-tip");
+      g.addEventListener("mouseenter", () => {
+        const d = state.detail;
+        if (key.startsWith("table:")) {
+          const table = key.slice(6);
+          const tsum = ((state.tableSum[d?.id] || {}).summaries || {})[table];
+          flowTip.innerHTML = `<div class="flow-tip-fn">${esc(table)}</div><div class="flow-tip-loc">database table</div>` +
+            (tsum ? `<div class="flow-tip-sum">${tableSumBody(tsum, false)}</div>` : '<div class="flow-tip-none">No summary for this table yet. See the Tables &amp; indexes tab.</div>');
+        } else {
+          const [fn, file] = key.split("|");
+          const sum = ((state.ai[d?.id] || {}).functions || {})[key];
+          flowTip.innerHTML = `<div class="flow-tip-fn">${esc(fn)}</div><div class="flow-tip-loc">${esc(file)}</div>` +
+            (sum ? `<div class="flow-tip-sum">${fnSumHTML(sum)}</div>` : '<div class="flow-tip-none">No summary yet. Use “Summarize” to get one.</div>');
+        }
+        flowTip.classList.add("show");
+      });
+      g.addEventListener("mousemove", (e) => {
+        const pad = 14, w = flowTip.offsetWidth, h = flowTip.offsetHeight;
+        let x = e.clientX + pad, y = e.clientY + pad;
+        if (x + w > innerWidth - 8) x = e.clientX - w - pad;
+        if (y + h > innerHeight - 8) y = e.clientY - h - pad;
+        flowTip.style.left = Math.max(8, x) + "px";
+        flowTip.style.top = Math.max(8, y) + "px";
+      });
+      g.addEventListener("mouseleave", () => flowTip.classList.remove("show"));
+    });
+  }
+  const hideFlowTip = () => flowTip && flowTip.classList.remove("show");
+
+  // Replace the placeholder reserved in each function box's label with the VS Code / side-panel icons.
+  function attachFlowIcons(container, nodeLocs) {
+    container.querySelectorAll("g.node").forEach((g) => {
+      const m = /(?:^|-)(N\d+)-/.exec(g.id || "");
+      const loc = m && nodeLocs[m[1]];
+      const slot = g.querySelector(".fl-icons");
+      if (!slot) return;
+      slot.innerHTML = loc ? refIcons(loc[0], loc[1]) : "";
+    });
+  }
+
+  // ---------------------------------------------------------------- walkthrough
+  async function renderWalk(body) {
+    const d = state.detail;
+    let st = state.walk[d.id];
+    if (!st) {
+      body.innerHTML = '<div class="spinner">Loading…</div>';
+      try { st = state.walk[d.id] = await api(`/api/requests/${d.id}/walkthrough`); }
+      catch (e) { body.innerHTML = `<div class="error-box">${esc(e.message)}</div>`; return; }
+      if (state.tab !== "walk" || state.detail?.id !== d.id) return;
+    }
+    body.innerHTML = walkHTML(d, st);
+    body.onclick = (e) => {
+      if (e.target.closest("#walk-run")) { runWalk(d); return; }
+      const a = e.target.closest("[data-ask]"); if (a) { e.preventDefault(); openAsk(d, a.dataset.ask); return; }
+      const f = e.target.closest("[data-fold]");
+      if (f) {
+        // Collapse or expand one function (and everything it called), like a comment thread.
+        const si = +f.dataset.fold, sec = f.closest(".walk-sec");
+        const fold = state.walkFold[d.id] || (state.walkFold[d.id] = new Set());
+        const on = !fold.has(si);
+        on ? fold.add(si) : fold.delete(si);
+        sec.classList.toggle("folded", on);
+        const t = sec.querySelector(":scope > .walk-head .walk-toggle");
+        t.textContent = on ? "+" : "−"; t.title = on ? "Expand" : "Collapse"; t.setAttribute("aria-expanded", String(!on));
+        if (on && sec.getBoundingClientRect().top < $("#detail").getBoundingClientRect().top) sec.scrollIntoView({ block: "start" });
+        return;
+      }
+      const q = e.target.closest("[data-q]"); if (q) { e.preventDefault(); gotoQuery(+q.dataset.q); }
+    };
+    if (!state.asks[d.id]) loadAsks(d.id);
+  }
+
+  async function runWalk(d) {
+    const prev = state.walk[d.id] || {};
+    state.walk[d.id] = { ...prev, generating: true, error: null };
+    if (state.tab === "walk") renderWalk($("#tab-body"));
+    let r;
+    try { r = await api(`/api/requests/${d.id}/walkthrough`, { method: "POST" }); }
+    catch (e) { r = { ...prev, generating: false, error: e.message }; }
+    state.walk[d.id] = r;
+    if (state.tab === "walk" && state.detail?.id === d.id) renderWalk($("#tab-body"));
+  }
+
+  // ---------------------------------------------------------------- ask Claude about a walkthrough line
+  // A Claude icon on each walkthrough line opens a chat at the bottom of the request details. Your message
+  // goes to Claude Code with the line, its explanation, the function's source, the recorded values and SQL;
+  // one answer per question, kept with the request.
+  const ICON_CLAUDE = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><g stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 1.6v4.2M8 10.2v4.2M1.6 8h4.2M10.2 8h4.2M3.5 3.5l3 3M9.5 9.5l3 3M12.5 3.5l-3 3M6.5 9.5l-3 3"/></g></svg>';
+  $("#ask-logo").innerHTML = ICON_CLAUDE;
+
+  function askIcon(si, ii, count) {
+    return `<span class="fref"><button type="button" class="fref-btn ask-btn${count ? " has-asks" : ""}" data-ask="${si}:${ii}" title="${count ? `Ask Claude about this line (${count} earlier question${count === 1 ? "" : "s"})` : "Ask Claude about this line"}" aria-label="Ask Claude about this line">${ICON_CLAUDE}</button></span>`;
+  }
+
+  function askCounts(reqId) {
+    const m = new Map();
+    const st = state.asks[reqId];
+    for (const a of (st && st.asks) || []) m.set(a.node + ":" + a.line, (m.get(a.node + ":" + a.line) || 0) + 1);
+    return m;
+  }
+
+  async function loadAsks(reqId) {
+    try { state.asks[reqId] = await api(`/api/requests/${reqId}/ask`); }
+    catch { state.asks[reqId] = { asks: [], pending: [] }; return; }
+    refreshAskViews(reqId);
+  }
+
+  function refreshAskViews(reqId) {
+    if (state.tab === "walk" && state.detail?.id === reqId) {
+      const body = $("#tab-body"), top = $("#detail").scrollTop;
+      body.innerHTML = walkHTML(state.detail, state.walk[reqId] || {});
+      $("#detail").scrollTop = top;
+      markAsking();
+    }
+    if (ask.reqId === reqId && ask.mode === "line" && !$("#ask").classList.contains("hidden")) renderAsk();
+  }
+
+  const ask = { reqId: null, node: null, line: null, fn: "", file: "", text: "", key: null, mode: "req", drafts: {} };
+  $("#ask-tab").innerHTML = ICON_CLAUDE + " Claude";
+  // The code panel starts under the top bar, whatever height it wraps to.
+  new ResizeObserver(() => document.body.style.setProperty("--top-h", $(".topbar").offsetHeight + "px")).observe($(".topbar"));
+
+  function openAsk(d, key) {
+    const [si, ii] = key.split(":").map(Number);
+    const sec = state.walk[d.id]?.walkthrough?.sections?.[si];
+    const it = sec?.items?.[ii];
+    if (!it) return;
+    let node = null;
+    (function find(n) { for (const c of n.children || []) { if (c.id === sec.node) node = c; else find(c); } })(d.calls || {});
+    Object.assign(ask, { reqId: d.id, node: sec.node, line: it.line, text: it.text, key, fn: node?.fn || "", file: node?.file || "" });
+    showAsk("line");
+  }
+
+  // The bottom Claude tab: chat about the whole request.
+  function openChat(d) {
+    if (ask.reqId !== d.id) Object.assign(ask, { reqId: d.id, key: null, node: null, line: null });
+    showAsk("req");
+    if (!state.chats[d.id]) loadChat(d.id);
+  }
+
+  function showAsk(mode) {
+    saveDraft();
+    ask.mode = mode;
+    $("#ask").classList.remove("hidden");
+    placeAsk();
+    renderAsk();
+    markAsking();
+    $("#ask-input").value = ask.drafts[draftKey()] || "";
+    fitInput();
+    $("#ask-input").focus();
+  }
+
+  const draftKey = () => ask.mode === "req" ? "req:" + ask.reqId : "line:" + ask.reqId + ":" + ask.key;
+  const saveDraft = () => { if (!$("#ask").classList.contains("hidden")) ask.drafts[draftKey()] = $("#ask-input").value; };
+
+  function closeAsk() {
+    saveDraft();
+    $("#ask").classList.add("hidden");
+    markAsking();
+    placeAsk();
+  }
+
+  function markAsking() {
+    document.querySelectorAll(".walk-item.asking").forEach((el) => el.classList.remove("asking"));
+    if (ask.key && ask.mode === "line" && !$("#ask").classList.contains("hidden") && ask.reqId === state.detail?.id) document.querySelector(`.walk-item[data-walk="${ask.key}"]`)?.classList.add("asking");
+  }
+
+  async function loadChat(reqId, chat) {
+    let r;
+    try { r = await api(`/api/requests/${reqId}/chat` + (chat ? "?chat=" + chat : "")); }
+    catch (e) { r = { chat: chat || 1, messages: [], error: e.message }; }
+    if (state.chats[reqId]?.pending) return;  // a message was sent meanwhile; its answer brings the chat
+    state.chats[reqId] = r;
+    if (ask.reqId === reqId && ask.mode === "req") renderAsk();
+  }
+
+
+  function renderChat() {
+    const st = state.chats[ask.reqId];
+    const d = state.detail && state.detail.id === ask.reqId ? state.detail : null;
+    $("#ask-where").textContent = d ? `${d.request.method} ${d.request.path}` : "";
+    $("#ask-where").title = $("#ask-where").textContent;
+    if (!st) { $("#ask-body").innerHTML = '<div class="spinner">Loading…</div>'; return; }
+    const intro = `<div class="ask-ctx">Ask anything about this request: why it's slow, what a value was, where a check failed, how to change something.
+        <div class="ask-ctx-note">Pick below what Claude gets from the recording; the choice is fixed once the conversation starts (New chat to change it). Claude remembers this conversation for follow-ups, and it's saved with the request. Counts toward your plan's usage: the more you send, the more it uses.</div></div>`;
+    renderParts(st);
+    $("#ask-body").innerHTML = intro + (st.messages || []).map((m) => m.role === "user"
+        ? `<div class="ask-q">${esc(m.text)}</div>`
+        : `<div class="ask-a from-claude">${mdBlock(m.text)}<div class="ask-meta">Claude Code (${esc(modelName(m.model))}) · ${new Date(m.created * 1000).toLocaleString()}</div></div>`).join("") +
+      (st.pending ? `<div class="ask-q">${esc(st.pending)}</div><div class="spinner" style="padding:2px 0">Claude is reading the whole request…</div>` : "") +
+      (st.error ? `<div class="error-box">${esc(st.error)}</div>` : "");
+    $("#ask-send").disabled = !!st.pending;
+    $("#ask-new").disabled = !!st.pending || !(st.messages || []).length;
+    const body = $("#ask-body");
+    body.scrollTop = body.scrollHeight;
+  }
+
+  // Show the exact text one chat part sends to Claude, read-only, in the code panel.
+  async function openPartText(reqId, key) {
+    side.part = key;
+    if (side.reqId !== reqId) Object.assign(side, { reqId, file: null, line: 1, seq: null, node: null, history: [] });
+    if (state.detail && state.detail.id === reqId) side.trace = state.detail;
+    $("#side").classList.add("showing-part");
+    showSide();
+    const body = $("#side-body");
+    $("#side-file").textContent = "Sent to Claude";
+    $("#side-file").title = "";
+    $("#side-step").innerHTML = "";
+    $("#side-vsc").disabled = true;
+    $("#side-prev").disabled = $("#side-next").disabled = !(sideIdx()?.total);
+    $("#side-note").textContent = "";
+    body.dataset.key = "part:" + reqId + "|" + key;
+    body.innerHTML = '<div class="spinner" style="padding:16px">Loading…</div>';
+    renderParts(state.chats[ask.reqId]);
+    let r;
+    try { r = await api(`/api/requests/${reqId}/chat/part?` + qs({ key })); }
+    catch (e) { if (side.part === key) body.innerHTML = `<div class="error-box" style="margin:12px">${esc(e.message)}</div>`; return; }
+    if (side.part !== key || body.dataset.key !== "part:" + reqId + "|" + key) return;
+    clearMatches();
+    $("#side-file").textContent = `Sent to Claude · ${r.label}`;
+    $("#side-file").title = `The text “${r.label}” adds to the whole-request chat`;
+    $("#side-note").innerHTML = `This is exactly what <b>${esc(r.label)}</b> sends to Claude (${fmtSize(r.text.length)}). Prev/Next or any file link goes back to the code.`;
+    const lines = (r.text || "(nothing)").split("\n");
+    body.innerHTML = `<div class="src part-text" style="--seq-w:0px;--ln-w:calc(${String(lines.length).length}ch + 14px)">${lines.map((t, i) =>
+      `<div class="src-line" id="src-${i + 1}"><span class="ln">${i + 1}</span><span class="seq-cell"></span><span class="code">${esc(t) || " "}</span></div>`).join("")}</div>`;
+    body.scrollTop = 0;
+  }
+
+  // ---- what to send: one chip per part of the recording, chosen per conversation (remembered for the next one)
+  const ALL_PARTS = ["request", "functions", "timeline", "values", "sql", "api_summary", "walkthrough"];
+  function pickedParts() {
+    try { const v = JSON.parse(localStorage.getItem("tracer.chatParts")); if (Array.isArray(v)) return v; } catch {}
+    return ALL_PARTS.slice();
+  }
+  const fmtSize = (n) => n < 1024 ? `${n} B` : `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  function renderParts(st) {
+    const box = $("#ask-parts");
+    box.classList.toggle("hidden", ask.mode !== "req");
+    if (!st || !st.parts) { box.innerHTML = ""; return; }
+    const locked = !!((st.messages || []).length || st.pending);
+    const sel = new Set(locked && Array.isArray(st.chosen) ? st.chosen : pickedParts());
+    const total = st.parts.filter((p) => sel.has(p.key)).reduce((a, p) => a + p.size, 0);
+    box.innerHTML = `<span class="ask-parts-label">${locked ? "Sent with this chat:" : "Send:"}</span>` + st.parts.map((p) => {
+      const none = !p.size, on = sel.has(p.key) && !none;
+      return `<span class="part-item${on ? " on" : ""}${none ? " none" : ""}"><button type="button" class="part-chip${on ? " on" : ""}" data-part="${p.key}" aria-pressed="${on}" ${none || locked ? "disabled" : ""}
+        title="${esc(p.desc)}${none ? " (nothing recorded for this request)" : ` · about ${fmtSize(p.size)}`}${locked ? " · fixed for this chat; New chat to change" : ""}">${on ? "✓ " : ""}${esc(p.label)}${none ? "" : ` <span class="part-size">${fmtSize(p.size)}</span>`}</button>${none ? "" : `<button type="button" class="part-view${side.part === p.key && side.reqId === ask.reqId ? " current" : ""}" data-view="${p.key}" title="See exactly what this sends to Claude (opens in the code panel)" aria-label="See what ${esc(p.label)} sends">${ICONS.eye}</button>`}</span>`;
+    }).join("") + `<span class="ask-parts-total">${fmtSize(total)}</span>`;
+  }
+  $("#ask-parts").addEventListener("click", (e) => {
+    const v = e.target.closest("[data-view]");
+    if (v) { openPartText(ask.reqId, v.dataset.view); return; }
+    const b = e.target.closest("[data-part]");
+    if (!b || b.disabled) return;
+    const sel = new Set(pickedParts());
+    sel.has(b.dataset.part) ? sel.delete(b.dataset.part) : sel.add(b.dataset.part);
+    localStorage.setItem("tracer.chatParts", JSON.stringify(ALL_PARTS.filter((k) => sel.has(k))));
+    renderParts(state.chats[ask.reqId]);
+  });
+
+  async function sendChat() {
+    const reqId = ask.reqId;
+    const message = $("#ask-input").value.trim();
+    const st = state.chats[reqId] = state.chats[reqId] || { chat: null, messages: [] };
+    if (!message || st.pending) return;
+    st.pending = message;
+    st.error = null;
+    $("#ask-input").value = "";
+    ask.drafts["req:" + reqId] = "";
+    renderAsk();
+    let r;
+    try {
+      r = await api(`/api/requests/${reqId}/chat`, { method: "POST", headers: { "Content-Type": "application/json", "X-Tracer": "1" },
+        body: JSON.stringify({ chat: st.chat, message, parts: Array.isArray(st.chosen) ? st.chosen : pickedParts() }) });
+    } catch (e) { r = { ...st, error: e.message }; }
+    if (r.error) {
+      r.pending = null;
+      // Put the message back so it isn't lost.
+      if (ask.reqId === reqId && ask.mode === "req" && !$("#ask-input").value) $("#ask-input").value = message;
+    }
+    state.chats[reqId] = r;
+    if (ask.reqId === reqId && ask.mode === "req") renderAsk();
+  }
+
+  $("#ask-new").onclick = () => {
+    const st = state.chats[ask.reqId];
+    if (!st || st.pending) return;
+    state.chats[ask.reqId] = { chat: (st.chat || 1) + 1, messages: [], parts: st.parts, chosen: null };
+    renderAsk();
+    $("#ask-input").focus();
+  };
+  $("#ask-tab").onclick = () => state.detail && openChat(state.detail);
+  document.querySelectorAll(".ask-tabbtn").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.mode === ask.mode) return;
+    if (b.dataset.mode === "req" && state.detail) openChat(state.detail); else showAsk(b.dataset.mode);
+  }));
+
+  // Sit over the bottom of the request details only, whatever the list and code panel widths are.
+  // The chat sits below the request details in the same column, so the details shrink to make room.
+  function placeAsk() {
+    const tab = $("#ask-tab");
+    tab.classList.toggle("hidden", !$("#ask").classList.contains("hidden") || state.view !== "requests" || !state.detail);
+    // Sits on the bottom edge of the screen, centered under the request details.
+    const r = $(".detail-col").getBoundingClientRect();
+    tab.style.left = r.left + r.width / 2 + "px";
+  }
+  new ResizeObserver(placeAsk).observe($(".detail-col"));
+
+  // Block Markdown for answers: paragraphs, "- " bullets and ``` code blocks; inline parts go through md().
+  function mdBlock(text) {
+    return String(text || "").split(/```[\w-]*\n?([\s\S]*?)```/g).map((part, i) => {
+      if (i % 2) return `<pre>${esc(part.replace(/\n$/, ""))}</pre>`;
+      return part.split(/\n\s*\n/).map((para) => {
+        const lines = para.split("\n").filter((l) => l.trim());
+        if (!lines.length) return "";
+        if (lines.every((l) => /^\s*[-*] /.test(l))) return `<ul>${lines.map((l) => `<li>${md(l.replace(/^\s*[-*] /, ""))}</li>`).join("")}</ul>`;
+        return `<p>${lines.map(md).join("<br>")}</p>`;
+      }).join("");
+    }).join("");
+  }
+
+  function renderAsk() {
+    $("#ask-tab-line").classList.toggle("hidden", !ask.key);
+    $("#ask-tab-req").classList.toggle("active", ask.mode === "req");
+    $("#ask-tab-line").classList.toggle("active", ask.mode === "line");
+    $("#ask-new").classList.toggle("hidden", ask.mode !== "req");
+    $("#ask-input").placeholder = ask.mode === "req"
+      ? `Ask anything about this request… (${SEND_KEYS} to send)`
+      : `Ask about this line… (${SEND_KEYS} to send; send it empty for a deeper explanation)`;
+    fitInput();
+    if (ask.mode === "req") { renderChat(); return; }
+    $("#ask-parts").classList.add("hidden");
+    const st = state.asks[ask.reqId] || { asks: [], pending: [] };
+    const mine = (st.asks || []).filter((a) => a.node === ask.node && a.line === ask.line);
+    const pending = (st.pending || []).find((p) => p.node === ask.node && p.line === ask.line);
+    $("#ask-where").textContent = `${ask.fn}  ·  ${ask.file}:${ask.line}`;
+    $("#ask-where").title = `${ask.fn} · ${ask.file}:${ask.line}`;
+    const qHTML = (q) => q ? `<div class="ask-q">${esc(q)}</div>` : '<div class="ask-q empty">Explain this line in more detail.</div>';
+    $("#ask-body").innerHTML = `<div class="ask-ctx"><span class="walk-line">L${ask.line}</span>${md(ask.text)}
+        <div class="ask-ctx-note">Claude also gets this function's source, the real values its variables had, its SQL and the request/response. One answer per question; it counts toward your plan's usage.</div></div>` +
+      mine.map((a) => `${qHTML(a.question)}<div class="ask-a">${mdBlock(a.answer)}<div class="ask-meta">Claude Code (${esc(modelName(a.model))}) · ${new Date(a.created * 1000).toLocaleString()}</div></div>`).join("") +
+      (pending ? `${qHTML(pending.question)}<div class="spinner" style="padding:2px 0">Claude is reading the code and values…</div>` : "") +
+      (st.error && st.errorKey === ask.node + ":" + ask.line ? `<div class="error-box">${esc(st.error)}</div>` : "");
+    $("#ask-send").disabled = !!pending;
+    const body = $("#ask-body");
+    body.scrollTop = body.scrollHeight;
+  }
+
+  async function sendAsk() {
+    if (ask.mode === "req") { sendChat(); return; }
+    if (!ask.key) return;
+    const { reqId, node, line, text } = ask;
+    const question = $("#ask-input").value.trim();
+    const st = state.asks[reqId] = state.asks[reqId] || { asks: [], pending: [] };
+    if ((st.pending || []).some((p) => p.node === node && p.line === line)) return;
+    st.pending = [...(st.pending || []), { node, line, question }];
+    st.error = null;
+    $("#ask-input").value = "";
+    renderAsk();
+    let r;
+    try {
+      r = await api(`/api/requests/${reqId}/ask`, { method: "POST", headers: { "Content-Type": "application/json", "X-Tracer": "1" },
+        body: JSON.stringify({ node, line, explanation: text, question }) });
+    } catch (e) { r = { ...st, pending: (st.pending || []).filter((p) => !(p.node === node && p.line === line)), error: e.message }; }
+    if (r.error) r.errorKey = node + ":" + line;
+    state.asks[reqId] = r;
+    refreshAskViews(reqId);
+  }
+
+  $("#ask-form").addEventListener("submit", (e) => { e.preventDefault(); sendAsk(); });
+  // The text box grows with its lines, up to 8, then scrolls.
+  const SEND_KEYS = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘+Enter" : "Ctrl+Enter";
+  $("#ask-send").title = `Send (${SEND_KEYS})`;
+  function fitInput() {
+    const t = $("#ask-input");
+    const cs = getComputedStyle(t), line = parseFloat(cs.lineHeight) || 20;
+    const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+    t.style.height = "auto";
+    const max = line * 8 + pad;
+    t.style.height = Math.min(t.scrollHeight, max) + "px";
+    t.style.overflowY = t.scrollHeight > max ? "auto" : "hidden";
+  }
+  $("#ask-input").addEventListener("input", fitInput);
+  $("#ask-input").addEventListener("keydown", (e) => {
+    // Enter adds a line; Ctrl+Enter (⌘+Enter on a Mac) sends.
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); sendAsk(); }
+  });
+  $("#ask-close").onclick = closeAsk;
+  addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#ask").classList.contains("hidden") && ($("#ask").contains(document.activeElement) || $("#side").classList.contains("hidden"))) {
+      closeAsk(); e.stopPropagation();
+    }
+  }, true);
+  (() => {
+    const grip = $("#ask-grip");
+    const saved = +localStorage.getItem("tracer.askH");
+    if (saved) document.body.style.setProperty("--ask-h", saved + "px");
+    const setH = (h) => {
+      h = Math.round(Math.max(160, Math.min($(".detail-col").clientHeight - 120, h)));
+      document.body.style.setProperty("--ask-h", h + "px");
+      localStorage.setItem("tracer.askH", String(h));
+      placeAsk();
+    };
+    let drag = false;
+    grip.addEventListener("pointerdown", (e) => { drag = true; grip.setPointerCapture(e.pointerId); document.body.classList.add("ask-resizing"); e.preventDefault(); });
+    grip.addEventListener("pointermove", (e) => { if (drag) setH($(".detail-col").getBoundingClientRect().bottom - e.clientY); });
+    const end = () => { drag = false; document.body.classList.remove("ask-resizing"); };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+    grip.addEventListener("keydown", (e) => {
+      const h = $("#ask").offsetHeight;
+      if (e.key === "ArrowUp") { setH(h + 40); e.preventDefault(); }
+      if (e.key === "ArrowDown") { setH(h - 40); e.preventDefault(); }
+    });
+  })();
+
+  const WALK_ICONS = { pass: "✓", fail: "✗", error: "!", return: "↩", sql: "⛁", info: "•" };
+
+  function walkHTML(d, st) {
+    if (!d.calls) return '<div class="note">Call tracing was off for this request.</div>';
+    if (!st.lines_recorded) {
+      return `<div class="section"><h3>Line-by-line walkthrough</h3>
+        <p class="muted" style="margin:0 0 8px">A walkthrough explains every line that ran in this request, with the real values: what was read, which checks passed or failed, what was queried and what was returned.</p>
+        <div class="note">This request wasn't recorded line by line. Start the backend with <code>--lines</code>, then call the endpoint again:</div>
+        <pre class="block" style="margin-top:8px">../endpoint-tracer/bin/tracer run --lines -- venv/bin/python manage.py runserver</pre>
+        <p class="muted" style="font-size:12px;margin:8px 0 0">Recording every line slows requests down, so it's off by default.</p></div>`;
+    }
+    const err = st.error ? `<div class="error-box" style="margin-bottom:10px">${esc(st.error)}</div>` : "";
+    const w = st.walkthrough;
+    if (st.generating) return `<div class="section"><div class="spinner" style="padding:4px 0">Claude Code (${esc(modelName(st.model))}) is reading every line that ran… this can take a few minutes for big requests.</div></div>`;
+    if (!w) {
+      const login = st.cli_logged_in === false ? '<div class="note" style="margin-bottom:8px">Claude Code isn\'t signed in. Run <code>~/.local/bin/claude auth login</code> in a terminal first.</div>' : "";
+      return `<div class="section"><h3>Line-by-line walkthrough <span class="chip ai">AI</span></h3>${err}${login}
+        <p class="muted" style="margin:0 0 10px">Get every line that ran in this request explained in plain language, with the real values: what was read, which checks passed or failed, what was queried and what was returned.</p>
+        <div class="toolbar" style="margin:0"><button id="walk-run" class="primary">Write walkthrough</button>
+        <span class="muted" style="font-size:12px">Sends the source of the functions that ran, plus the recorded values and SQL, to Claude Code (${esc(modelName(st.model))}). Counts toward your plan's usage.</span></div></div>`;
+    }
+    // node id -> call info (function, file, depth)
+    const info = {};
+    (function index(n, depth) { for (const c of n.children || []) { info[c.id] = { fn: c.fn, file: c.file, line: c.line, depth }; index(c, depth + 1); } })(d.calls, 0);
+    const asked = askCounts(d.id);
+    // Nest the sections by call depth, like threaded comments: each function's lines, then the functions it called.
+    const fold = state.walkFold[d.id] || (state.walkFold[d.id] = new Set());
+    const root = { kids: [] }, stack = [{ depth: -1, node: root }];
+    (w.sections || []).forEach((sec, si) => {
+      const n = info[sec.node] || { fn: "function", file: "", depth: 0 };
+      const node = { sec, si, n, kids: [] };
+      while (stack[stack.length - 1].depth >= n.depth) stack.pop();
+      stack[stack.length - 1].node.kids.push(node);
+      stack.push({ depth: n.depth, node });
+    });
+    const countAll = (x) => x.kids.reduce((a, k) => a + 1 + countAll(k), 0);
+    const renderSec = ({ sec, si, n, kids }) => {
+      const items = (sec.items || []).map((it, ii) => `<li class="walk-item ${esc(it.status)}" data-walk="${si}:${ii}">
+          <span class="walk-icon" title="${esc(it.status)}">${WALK_ICONS[it.status] || "•"}</span>
+          <span class="walk-line">L${it.line}</span>
+          <span class="walk-text">${md(it.text)}${it.query >= 1 && d.queries[it.query - 1] ? ` <a href="#" data-q="${it.query - 1}" class="chip db">#${it.query}</a>` : ""}${it.line > 0 ? ` <span class="walk-ref">${refIcons(n.file, it.line)}${askIcon(si, ii, asked.get(sec.node + ":" + it.line))}</span>` : ""}</span>
+        </li>`).join("");
+      const inside = countAll({ kids });
+      const folded = fold.has(si);
+      const summary = `${(sec.items || []).length} line${(sec.items || []).length === 1 ? "" : "s"}${inside ? ` · ${inside} call${inside === 1 ? "" : "s"} inside` : ""}`;
+      return `<div class="walk-sec${folded ? " folded" : ""}" data-si="${si}">
+        <div class="walk-head"><button type="button" class="walk-toggle" data-fold="${si}" aria-expanded="${!folded}" title="${folded ? "Expand" : "Collapse"}">${folded ? "+" : "−"}</button><span class="fn">${esc(n.fn)}</span> <span class="muted mono" style="font-size:11.5px">${esc(n.file)}${n.line ? ":" + n.line : ""}</span> ${refIcons(n.file, n.line)}<span class="walk-folded-note">${summary}</span></div>
+        <div class="walk-body"><button type="button" class="walk-thread" data-fold="${si}" title="Collapse ${esc(n.fn)}" aria-label="Collapse ${esc(n.fn)}"></button>
+          <div class="walk-inner"><ul class="walk-items">${items}</ul>${kids.map(renderSec).join("")}</div></div></div>`;
+    };
+    const sections = root.kids.map(renderSec).join("");
+    return `<div class="section"><h3>What happened <span class="chip ai">AI</span></h3>${err}
+        <p class="api-sum-text" style="margin-bottom:6px">${md(w.outcome || "")}</p>
+        <div class="ai-meta">Written by Claude Code (${esc(modelName(st.model))}) from the recorded execution. It can be wrong, so check the code for anything important.
+          <button id="walk-run" class="ghost">Write again</button></div></div>
+      <div class="legend walk-legend"><span>✓ passed</span><span>✗ failed / stopped</span><span>! exception</span><span>⛁ query</span><span>↩ return</span></div>
+      <div class="walk">${sections}</div>`;
+  }
+
+  // ---------------------------------------------------------------- http
+  function renderHTTP(body) {
+    const d = state.detail, req = d.request, resp = d.response || {};
+    const headers = Object.entries(req.headers || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(v)}</dd>`).join("");
+    body.innerHTML = `
+      <div class="section"><h3>Request headers</h3><dl class="kv">${headers}</dl></div>
+      <div class="section"><h3>Request body</h3>${req.body ? `<pre class="block">${esc(req.body)}</pre>` : '<span class="muted">empty</span>'}</div>
+      <div class="section"><h3>Response <span class="status-code ${statusClass(resp.status)}">${resp.status ?? ""}</span> <span class="muted">${esc(resp.content_type || "")}${resp.size != null ? " · " + resp.size.toLocaleString() + " bytes" : ""}</span></h3>
+        ${resp.body ? `<pre class="block">${esc(resp.body)}</pre>` : '<span class="muted">not captured (empty, binary or streaming)</span>'}</div>
+      <p class="muted" style="font-size:12px">Authorization and cookie headers, and fields named like password, token, secret or otp, are masked before they are stored.</p>`;
+  }
+
+  // ---------------------------------------------------------------- endpoints view
+  async function loadEndpoints() {
+    state.endpoints = await api("/api/endpoints?" + qs({ app: state.app })).catch(() => []);
+    renderEndpoints();
+  }
+
+  function renderEndpoints() {
+    const { key, dir } = state.sort;
+    const q = state.q.toLowerCase();
+    const rows = state.endpoints
+      .filter((e) => (!state.methods.size || state.methods.has(e.method)) && (!q || (e.route || "").toLowerCase().includes(q) || (e.view || "").toLowerCase().includes(q)))
+      .sort((a, b) => (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0) * dir);
+    $("#endpoint-rows").innerHTML = rows.map((e) => `<tr data-method="${esc(e.method)}" data-route="${esc(e.route)}">
+      <td><span class="method ${esc(e.method)}">${esc(e.method)}</span></td>
+      <td class="route">${esc(e.route)}${e.summary ? `<div class="ep-sum" title="${esc(plainMd(e.summary))}">${md(e.summary)}</div>` : ""}</td>
+      <td class="view" title="${esc(e.view || "")}">${esc(e.view || "")}</td>
+      <td class="num">${e.hits}</td>
+      <td class="num">${fmtMs(e.avg_ms)}</td>
+      <td class="num">${fmtMs(e.max_ms)}</td>
+      <td class="num"><span class="qc ${qcClass(e.avg_queries)}">${(e.avg_queries || 0).toFixed(1)}</span></td>
+      <td class="num"><span class="qc ${qcClass(e.max_queries)}">${e.max_queries}</span></td>
+      <td class="num">${e.errors || ""}</td>
+      <td class="muted">${ago(e.last_ts)}</td>
+      <td><a href="/api/endpoints/export.md?${qs({ method: e.method, route: e.route, app: state.app })}" download title="Markdown doc from the latest trace">.md</a></td>
+    </tr>`).join("") || `<tr><td colspan="11" class="muted" style="text-align:center;padding:30px">No endpoints captured yet.</td></tr>`;
+  }
+
+  $("#endpoint-rows").addEventListener("click", (e) => {
+    if (e.target.closest("a")) return;
+    const tr = e.target.closest("tr[data-route]");
+    if (!tr) return;
+    state.route = { method: tr.dataset.method, route: tr.dataset.route };
+    setView("requests");
+    loadRequests().then(() => state.requests[0] && select(state.requests[0].id));
+  });
+  document.querySelector(".endpoints thead").addEventListener("click", (e) => {
+    const th = e.target.closest("th[data-sort]");
+    if (!th) return;
+    const key = th.dataset.sort;
+    state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : (["route", "method", "view"].includes(key) ? 1 : -1) };
+    renderEndpoints();
+  });
+
+  // ---------------------------------------------------------------- top-level wiring
+  function setView(v) {
+    state.view = v;
+    document.querySelectorAll(".views button").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+    $("#requests-view").classList.toggle("hidden", v !== "requests");
+    $("#endpoints-view").classList.toggle("hidden", v !== "endpoints");
+    placeAsk();
+    if (v === "endpoints") { history.replaceState(null, "", "#/endpoints"); loadEndpoints(); }
+    else if (state.selected) history.replaceState(null, "", `#/requests/${state.selected}/${state.tab}`);
+  }
+  document.querySelector(".views").onclick = (e) => { const b = e.target.closest("button"); if (b) setView(b.dataset.view); };
+  $("#request-list").onclick = (e) => { const li = e.target.closest("li[data-id]"); if (li) select(li.dataset.id, { keepTab: true }); };
+  let searchTimer;
+  $("#search").oninput = (e) => {
+    state.q = e.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => (state.view === "endpoints" ? renderEndpoints() : loadRequests()), 200);
+  };
+  (() => {
+    const btn = $("#method-btn"), pop = $("#method-pop");
+    const boxes = [...pop.querySelectorAll("input[type=checkbox]")];
+    const apply = () => {
+      state.methods = new Set(boxes.filter((b) => b.checked).map((b) => b.value));
+      $("#method-label").textContent = state.methods.size ? [...state.methods].join(", ") : "All methods";
+      btn.classList.toggle("filtered", state.methods.size > 0);
+      state.view === "endpoints" ? renderEndpoints() : loadRequests();
+    };
+    const show = (open) => { pop.classList.toggle("hidden", !open); btn.setAttribute("aria-expanded", String(open)); };
+    btn.onclick = () => show(pop.classList.contains("hidden"));
+    boxes.forEach((b) => (b.onchange = apply));
+    $("#method-all").onclick = () => { boxes.forEach((b) => (b.checked = false)); apply(); show(false); };
+    document.addEventListener("click", (e) => { if (!e.target.closest("#method-msel")) show(false); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !pop.classList.contains("hidden")) { show(false); btn.focus(); } });
+  })();
+  $("#app-select").onchange = (e) => { state.app = e.target.value; state.route = null; loadRequests(); if (state.view === "endpoints") loadEndpoints(); };
+  $("#clear-btn").onclick = async () => {
+    if (!confirm(`Delete all captured traces${state.app ? " for " + state.app : ""}? This can't be undone.`)) return;
+    await api("/api/requests?" + qs({ app: state.app }), { method: "DELETE" });
+    state.selected = null; state.detail = null; state.tablesCache = {};
+    loadRequests();
+  };
+
+  function matchesFilters(r) {
+    if (state.app && r.app !== state.app) return false;
+    if (state.methods.size && !state.methods.has(r.method)) return false;
+    if (state.route && (r.route !== state.route.route || r.method !== state.route.method)) return false;
+    if (state.q) {
+      const q = state.q.toLowerCase();
+      if (![r.path, r.route, r.view].some((x) => (x || "").toLowerCase().includes(q))) return false;
+    }
+    return true;
+  }
+
+  function connectEvents() {
+    const live = $("#live");
+    const es = new EventSource("/api/events");
+    es.addEventListener("hello", () => { live.className = "live on"; live.lastElementChild.textContent = "live"; });
+    es.addEventListener("request", (ev) => {
+      const r = JSON.parse(ev.data);
+      if (!state.app) { state.app = r.app; loadStatus(); }
+      if (!matchesFilters(r)) return;
+      state.requests.unshift(r);
+      const ul = $("#request-list");
+      if (!state.selected && state.requests.length === 1) $("#detail").innerHTML = "";
+      ul.insertAdjacentHTML("afterbegin", itemHTML(r, true));
+      $("#list-count").textContent = `${state.requests.length} requests`;
+      if (state.view === "endpoints") loadEndpoints();
+    });
+    es.addEventListener("agent", () => loadStatus());
+    es.addEventListener("findings", (ev) => {
+      const { id } = JSON.parse(ev.data);
+      if (state.detail?.id !== id) return;
+      api(`/api/requests/${id}`).then((fresh) => {
+        if (state.detail?.id !== id) return;
+        state.detail.analysis = fresh.analysis;
+        state.detail.explained = fresh.explained;
+        if (state.tab === "overview") renderDetail();
+        else { const b = document.querySelector('#detail .tabs button[data-tab="overview"] .count'); const n = (fresh.analysis.findings || []).filter((f) => f.severity !== "info").length; if (b) b.textContent = n ? `⚠ ${n}` : ""; }
+      }).catch(() => {});
+    });
+    es.addEventListener("table_summary", (ev) => {
+      const { app, tables } = JSON.parse(ev.data);
+      const d = state.detail;
+      if (!d || d.app !== app || !d.analysis.tables.some((t) => tables.includes(t.table))) return;
+      loadTableSums(d, true);
+    });
+    es.addEventListener("endpoint_summary", (ev) => {
+      const { key } = JSON.parse(ev.data);
+      const local = key.replace(/^api:/, "");
+      delete state.apiSum[local];
+      const d = state.detail;
+      if (d && apiKeyOf(d) === local && state.tab === "overview") loadApiSum(d);
+      if (state.view === "endpoints") loadEndpoints();
+    });
+    es.addEventListener("cleared", () => { state.selected = null; loadRequests(); });
+    es.onerror = () => { live.className = "live off"; live.lastElementChild.textContent = "reconnecting"; };
+  }
+
+  setInterval(() => document.querySelectorAll("[data-ts]").forEach((el) => (el.textContent = ago(+el.dataset.ts))), 15000);
+
+  (async function boot() {
+    await loadStatus();
+    const [, view, id, tab] = location.hash.split("/");
+    await loadRequests();
+    connectEvents();
+    if (view === "endpoints") setView("endpoints");
+    else if (view === "requests" && id) { state.tab = tab || "overview"; select(id, { keepTab: true }); }
+  })();
+})();

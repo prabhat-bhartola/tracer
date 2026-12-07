@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Convenience wrapper: bin/tracer serve | bin/tracer run -- <backend command>
+# Uses $TRACER_PYTHON if set, else the tracer's own venv (psycopg for EXPLAIN, anthropic for
+# AI summaries), else python3.
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_PY="python3"
+[ -x "$HERE/venv/bin/python" ] && DEFAULT_PY="$HERE/venv/bin/python"
+PY="${TRACER_PYTHON:-$DEFAULT_PY}"
+PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m tracer "$@"
