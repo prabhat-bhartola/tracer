@@ -848,3 +848,134 @@ body.ctrl-down .side-body .src-line .code { cursor: pointer; }
 /* "Auto-open" toggle in the code panel header: open the code viewer whenever the walkthrough plays */
 .side-head .icon-btn.side-autoplay { width: auto; padding: 0 7px; gap: 4px; font-size: 11.5px; }
 .side-autoplay span { white-space: nowrap; }
+
+/* code comments: rows above code lines with no line number, like an IDE's inline hints */
+.src-cmt { display: grid; grid-template-columns: var(--ln-w, 44px) 6px auto; border-left: 3px solid transparent; user-select: none; }
+.src.has-seq .src-cmt { grid-template-columns: var(--ln-w, 44px) var(--seq-w, 10ch) auto; }
+.src-cmt .code { white-space: pre-wrap; padding-left: var(--ind, 0); padding-right: 16px; color: color-mix(in srgb, var(--ok) 55%, var(--muted)); font-style: italic; line-height: 1.45; padding-top: 1px; padding-bottom: 1px; }
+.src-cmt .cmt-mark { font-style: normal; opacity: .7; }
+.cmt-note { position: sticky; left: 0; padding: 6px 12px; font: 12.5px var(--sans, inherit); color: var(--muted); border-bottom: 1px solid var(--border); background: var(--panel-2); display: flex; align-items: center; gap: 8px; }
+.cmt-note button { padding: 2px 8px; font-size: 12px; }
+.src-cmt .cmt-text { display: block; max-width: min(96ch, calc(var(--cmt-w, 100vw) - var(--ln-w, 44px) - var(--seq-w, 10ch) - var(--ind, 0ch) - 26px)); }
+
+/* the playing line's countdown follows the text instead of sitting on top of it */
+.walk-count { position: static; display: inline-block; margin-left: 8px; vertical-align: 1px; white-space: nowrap; }
+.walk-item.playing .walk-text { padding-right: 0; }
+
+/* SQL panel: at the bottom of the code panel (the code shrinks), like the Claude panel under the details */
+.sqlp { flex: none; position: relative; height: var(--sql-h, 40%); min-height: 120px; max-height: calc(100% - 160px); display: flex; flex-direction: column; background: var(--panel); border-top: 1px solid var(--border); border-radius: 0 0 var(--r) var(--r); }
+.sqlp-grip { top: -6px; }
+.sqlp-grip:hover::before, .sqlp-grip:focus-visible::before { background: var(--db); }
+.sqlp-logo { color: var(--db); display: inline-flex; }
+.sqlp-body { flex: 1; overflow: auto; padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 12px; font-size: 12.5px; }
+.sqlp-note { color: var(--muted); font-size: 12px; }
+.sqlp-q { border-left: 3px solid var(--db); padding-left: 10px; display: flex; flex-direction: column; gap: 6px; }
+.sqlp-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sqlp-sum .idx { font: 600 12px var(--mono); }
+.sqlp-open { margin-left: auto; font-size: 12px; }
+.sqlp-q pre.sql { margin: 0; max-height: 220px; overflow: auto; }
+.sql-tab { z-index: 45; }
+.sql-tab svg { color: var(--db); }
+.sql-tab.has-sql { color: var(--text); border-color: color-mix(in srgb, var(--db) 55%, var(--border)); }
+.sql-tab-n { display: inline-block; min-width: 16px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--db) 22%, transparent); color: var(--db); font: 600 11px/16px var(--mono); text-align: center; }
+.side.showing-part .sql-tab, .side.showing-part .sqlp { display: none; }
+
+/* a narrow code panel keeps the file name readable: the header toggles show only their icons */
+.side-head { container-type: inline-size; }
+@container (max-width: 780px) {
+  .side-head .icon-btn.side-autoplay { width: 26px; padding: 0; }
+  .side-head .icon-btn.side-autoplay span:not(.spinner-inline) { display: none; }
+}
+
+/* stacked calls: the live code viewer is a card on top of read-only cards of the functions that called it */
+.side-layer { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; border-radius: inherit; }
+.side-grip { z-index: 6; }
+.side-stack { display: none; }
+.side.stacked .side-stack { display: block; position: absolute; inset: 0; z-index: 0; overflow: hidden; border-radius: inherit; }
+.side.stacked .side-layer { z-index: 1; margin: var(--stack-y, 0) 0 0 var(--stack-x, 0); background: var(--panel); border-left: 1px solid var(--border); border-top: 1px solid var(--border); border-radius: var(--r) 0 var(--r) 0; box-shadow: -10px -4px 26px rgba(0,0,0,.45); transition: margin .18s ease; }
+.stack-card { position: absolute; right: 0; bottom: 0; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border); border-top: 1px solid var(--border); border-radius: var(--r) 0 0 0; box-shadow: -8px -3px 20px rgba(0,0,0,.35); cursor: pointer; overflow: hidden; }
+.stack-card:first-child { border: 0; border-radius: inherit; box-shadow: none; }
+.stack-head { height: var(--stack-h, 31px); flex: none; display: flex; align-items: center; gap: 8px; padding: 0 10px; font-size: 12px; white-space: nowrap; overflow: hidden; border-bottom: 1px solid var(--border); color: var(--muted); }
+.stack-head .mono { color: var(--text); }
+.stack-card:hover .stack-head, .stack-card:hover .stack-head .mono { color: var(--accent); }
+.stack-body { flex: 1; min-height: 0; overflow: hidden; }
+.stack-body .src-row { display: grid; grid-template-columns: var(--ln-w, 44px) var(--seq-w, 6px) auto; border-left: 3px solid transparent; }
+.stack-body .src-row .ln { text-align: right; padding-right: 8px; color: var(--muted); user-select: none; }
+.stack-body .src-row .code { white-space: pre; }
+.stack-body .src-row.ran { background: var(--ok-soft); border-left-color: var(--ok); }
+.stack-body .src-row.call { background: color-mix(in srgb, var(--accent) 22%, transparent); border-left-color: var(--accent); }
+.stack-body .src-row.call .ln { color: var(--accent); font-weight: 600; }
+.stack-card:hover .stack-body { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.stack-body .src { padding-bottom: 60vh; }
+
+/* collapsible top bar: ︿ hides it, the slim ﹀ tab at the top centre brings it back */
+.top-toggle { padding: 0 7px; line-height: 20px; font-size: 13px; margin-left: 6px; }
+.top-expand { display: none; position: fixed; top: 0; left: 50%; transform: translateX(-50%); z-index: 80; height: 14px; padding: 0 14px; font-size: 11px; line-height: 12px; border: 1px solid var(--border); border-top: 0; border-radius: 0 0 6px 6px; background: var(--panel-2); color: var(--muted); }
+.top-expand:hover { color: var(--text); }
+body.top-collapsed .topbar { display: none; }
+body.top-collapsed .top-expand { display: block; }
+body.top-collapsed main { padding-top: 15px; }
+body.top-collapsed:not(.side-full) .side { top: 15px; }
+
+/* SQL panel header: one slim row */
+.sqlp .ask-head { padding: 2px 6px 2px 10px; gap: 8px; min-height: 0; }
+.sqlp .ask-head .icon-btn { padding: 0 6px; line-height: 20px; height: 22px; }
+.sqlp .ask-title { font-size: 12.5px; }
+.sqlp-body { padding-top: 6px; }
+.top-expand { padding: 0 26px; font-size: 12px; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, var(--panel-2)); }
+.top-expand:hover { color: var(--text); background: color-mix(in srgb, var(--accent) 26%, var(--panel-2)); }
+
+/* top bar close / open: the same small buttons as the request list's, on the right */
+.top-toggle { margin-left: 8px; }
+.top-expand { left: auto; right: calc(var(--g) + 10px); transform: none; height: 15px; padding: 0 7px; font-size: 14px; line-height: 13px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); border-top: 0; border-radius: 0 0 6px 6px; }
+.top-expand span { display: inline-block; transform: rotate(90deg); }
+.top-expand:hover { color: var(--text); background: var(--panel-2); border-color: var(--accent); }
+
+/* stacked calls: the top viewer is slightly see-through and slides in when you step into a function;
+   no margin animation, so the code under your eyes doesn't drift */
+.side.stacked .side-layer { transition: none; opacity: .95; }
+
+/* ---------------------------------------------------------------- stacked calls: the header stays on the original viewer */
+.side-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; border-radius: 0 0 var(--r) var(--r); }
+body.side-full .side-wrap { border-radius: 0; }
+.stack-card:first-child { border-radius: 0 0 0 var(--r); }
+body.side-full .stack-card:first-child { border-radius: 0; }
+/* entering a call: the new viewer eases in; leaving one: it eases out over the caller */
+.stack-leave { position: absolute; z-index: 2; right: 0; bottom: 0; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border); border-top: 1px solid var(--border); border-radius: var(--r) 0 var(--r) 0; box-shadow: -10px -4px 26px rgba(0,0,0,.45); opacity: .95; pointer-events: none; overflow: hidden; }
+.stack-leave .stack-body { flex: 1; }
+
+/* ---------------------------------------------------------------- collapsed top bar: same gap at the top as at the bottom */
+body.top-collapsed main { padding-top: var(--g); }
+body.top-collapsed:not(.side-full) .side { top: var(--g); }
+.top-expand { right: 0; top: calc(var(--g) + 8px); height: auto; padding: 0 7px; line-height: 20px; font-size: 14px; border: 1px solid var(--border); border-right: 0; border-radius: 6px 0 0 6px; }
+body.top-collapsed .side-head { padding-right: 26px; }
+body.top-collapsed:not(.side-open) .detail-head { padding-right: 34px; }
+
+/* stacked calls: no caller strips under the header; each newer viewer has its own path bar on top and covers
+   its caller up to the caller's line numbers. Only the top viewer is see-through. */
+.stack-head { height: 24px; }
+.stack-path { display: none; }
+.side.stacked .stack-path { display: flex; background: var(--panel); }
+.stack-head .stack-fn { color: var(--muted); }
+.side.stacked .side-layer { border-radius: 0 0 var(--r) 0; }
+.stack-card { border-radius: 0; box-shadow: -6px 0 16px rgba(0,0,0,.35); opacity: 1; }
+.stack-leave { border-radius: 0 0 var(--r) 0; }
+
+/* the four header toggles show only their icon (hover for the name) */
+.side-head .icon-btn.side-autoplay { width: 26px; padding: 0; }
+.side-head .icon-btn.side-autoplay span:not(.spinner-inline) { display: none; }
+
+/* loader over the code panel while a file is fetched or drawn for the first time */
+.side-loading { position: absolute; z-index: 6; top: 10px; left: 50%; transform: translateX(-50%); display: none; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px; font-size: 12px; color: var(--text); background: var(--panel-2); border: 1px solid var(--border); box-shadow: 0 4px 14px rgba(0,0,0,.35); pointer-events: none; }
+.side-loading.on { display: inline-flex; }
+
+/* big files: rows off screen aren't laid out or painted until they come near the view (every code row is one
+   line tall, so the space they keep is exact and nothing moves when they're drawn) */
+.src-line, .stack-body .src-row { content-visibility: auto; contain-intrinsic-size: auto calc(12.5px * 1.55); }
+.side.stacked .side-loading { top: 34px; }
+
+/* the line that calls into a function (and comes back): a rounded arrow before its number */
+.ln .call-ic { float: left; display: inline-flex; align-items: center; height: 1.55em; margin-left: 4px; color: var(--accent); opacity: .8; }
+.ln .call-ic svg { display: block; }
+/* what on this line takes the next step to another file: the call, or the return */
+mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit; border-radius: 3px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent); padding: 0 1px; margin: 0 -1px; }

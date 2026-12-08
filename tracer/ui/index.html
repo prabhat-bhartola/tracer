@@ -31,8 +31,10 @@
     </div>
     <div class="status">
       <span id="live" class="live off" title="Collector connection"><i></i><span>connecting</span></span>
+      <button type="button" id="top-collapse" class="icon-btn list-toggle top-toggle" title="Hide the top bar; reopen with » at the top right" aria-label="Hide the top bar">✕</button>
     </div>
   </header>
+  <button type="button" id="top-expand" class="top-expand" title="Show the top bar (filters, search, Requests / Endpoints)" aria-label="Show the top bar"><span>»</span></button>
 
   <main id="requests-view" class="split">
     <section class="list-pane">
@@ -108,6 +110,9 @@
         <button type="button" id="side-prev" class="icon-btn" title="Previous step: the line that ran before the current one" aria-label="Previous step" disabled></button>
         <button type="button" id="side-next" class="icon-btn" title="Next step: the line that ran after the current one" aria-label="Next step" disabled></button>
         <button type="button" id="side-out" class="icon-btn" title="Step out: back to the line that called this function" aria-label="Step out" disabled></button>
+        <button type="button" id="side-stackbtn" class="icon-btn side-autoplay" aria-pressed="true" aria-label="Stack calls: open each called function on top of its caller"></button>
+        <button type="button" id="side-comments" class="icon-btn side-autoplay" aria-pressed="false" aria-label="Comments: explain the code that ran"></button>
+        <button type="button" id="side-sqlauto" class="icon-btn side-autoplay" aria-pressed="false" aria-label="Open the SQL panel by itself on lines that ran SQL"></button>
         <button type="button" id="side-autoplay" class="icon-btn side-autoplay" aria-pressed="false" aria-label="Always open the code viewer when the walkthrough plays"></button>
         <button type="button" id="side-vals-toggle" class="icon-btn" title="Values: show or hide the values column (click an underlined name in the code to see its values)" aria-label="Values" aria-pressed="false"></button>
         <button type="button" id="side-vsc" class="icon-btn" title="Open this file in VS Code" aria-label="Open in VS Code"></button>
@@ -115,7 +120,12 @@
         <button type="button" id="side-close" class="icon-btn" title="Collapse (Esc); reopen with the Code tab on the right edge" aria-label="Collapse the code panel"></button>
       </span>
     </div>
+    <div class="side-wrap" id="side-wrap">
+    <div class="side-stack" id="side-stack" aria-label="The functions that called this one"></div>
+    <div class="side-layer" id="side-layer">
+    <div class="stack-path stack-head" id="stack-path"></div>
     <div class="side-note" id="side-note"></div>
+    <div class="side-loading" id="side-loading"><span class="spinner-inline"></span> Opening file…</div>
     <div class="side-main">
       <nav class="side-tree" id="side-tree" aria-label="Project files"></nav>
       <div class="tree-grip" id="tree-grip" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize the file explorer"></div>
@@ -125,6 +135,18 @@
       </div>
       <div class="vals-grip" id="vals-grip" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize the values column"></div>
       <section class="side-vals" id="side-vals" aria-label="Variable values"></section>
+    </div>
+    <button type="button" id="sql-tab" class="ask-tab sql-tab hidden" title="Show the SQL this line ran">SQL</button>
+    <section id="sqlp" class="sqlp hidden" aria-label="SQL this line ran">
+      <div class="ask-grip sqlp-grip" id="sqlp-grip" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize"></div>
+      <div class="ask-head">
+        <span class="ask-title"><span class="sqlp-logo" id="sqlp-logo"></span> SQL</span>
+        <span class="ask-where mono" id="sqlp-where"></span>
+        <button type="button" id="sqlp-close" class="icon-btn" title="Close the SQL panel" aria-label="Close the SQL panel">✕</button>
+      </div>
+      <div class="sqlp-body" id="sqlp-body"></div>
+    </section>
+    </div>
     </div>
   </aside>
   <button type="button" id="side-tab" class="side-tab hidden" title="Show the code panel">Code</button>

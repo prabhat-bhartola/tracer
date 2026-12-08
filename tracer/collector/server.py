@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .checks import findings
 from .definition import NotFoundHere, find_definition
-from .ai import AIError, Asks, Chats, Summarizer, TableSummarizer, Walkthroughs, endpoint_key, endpoint_summary_stale, _parse, _route
+from .ai import AIError, Asks, Chats, CodeComments, Summarizer, TableSummarizer, Walkthroughs, endpoint_key, endpoint_summary_stale, _parse, _route
 from .analysis import analyze_request, operation, tables_in  # noqa: F401
 from .explain import ExplainError, Explainer
 from .markdown import endpoint_markdown
@@ -57,6 +57,7 @@ class App:
         self.summarizer = Summarizer(self.store)
         self.table_summaries = TableSummarizer(self.store, self.summarizer._call)
         self.walkthroughs = Walkthroughs(self.store, self.summarizer._call)
+        self.comments = CodeComments(self.store, self.summarizer._call)
         self.asks = Asks(self.store, self.summarizer._call)
         self.chats = Chats(self.store, self.summarizer._call, self._chat_summaries)
         self.tables_queued = set()
@@ -549,6 +550,19 @@ def make_handler(app):
                     return self._send(200, app.walkthroughs.generate(data))
                 except AIError as exc:
                     return self._send(200, {**app.walkthroughs.cached(data), "error": str(exc)})
+            m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/comments", path)
+            if m and method in ("GET", "POST"):
+                _, data = app.load(m.group(1))
+                file = qs.get("file") or None
+                if method == "GET":
+                    return self._send(200, app.comments.cached(data, file))
+                # Uses the Claude plan, so only the Tracer UI may call it (a custom header blocks cross-site forms).
+                if self.headers.get("X-Tracer") != "1":
+                    raise NotFound("missing X-Tracer header")
+                try:
+                    return self._send(200, app.comments.generate(data, file))
+                except AIError as exc:
+                    return self._send(200, {**app.comments.cached(data, file), "error": str(exc)})
             m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/chat/part", path)
             if m and method == "GET":
                 name, data = app.load(m.group(1))

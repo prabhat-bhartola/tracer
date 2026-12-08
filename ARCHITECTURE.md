@@ -1,0 +1,274 @@
+# How Endpoint Tracer works
+
+This is the map of the code: what each part does, how data flows between them, and where to look when
+changing something. The [README](README.md) describes what you can do with the tool; this file describes how
+it does it. **Keep both up to date with every change** (a new feature, a changed behaviour, a new file,
+route, table or setting).
+
+## The big picture
+
+```
+ backend process (bajrang: manage.py runserver)                tracer collector (bin/tracer serve, :7070)
+┌───────────────────────────────────────────────┐   POST     ┌──────────────────────────────────────────┐
+│ tracer/boot/sitecustomize.py  (auto-loaded)    │ /api/ingest│ collector/server.py   HTTP + SSE server   │
+│   └─ tracer/agent.py                           │ ─────────► │   ├─ store.py      SQLite (data/traces.db)│
+│        patches Django's BaseHandler.get_response│  JSON,     │   ├─ explain.py    EXPLAIN via psycopg   │
+│        records SQL, calls, lines, values        │  background│   ├─ ai.py         Claude Code CLI       │
+│        sends one JSON trace per request         │  thread    │   ├─ checks.py / analysis.py  findings   │
+└───────────────────────────────────────────────┘            │   ├─ definition.py go to definition      │
+                                                             │   └─ markdown.py   .md export            │
+                                                             └──────────────┬───────────────────────────┘
+                                                        REST /api/... + SSE  │  static files
+                                                                             ▼
+                                                             ┌──────────────────────────────────────────┐
+                                                             │ tracer/ui  (index.html, app.js, style.css)│
+                                                             │ plain JS, no build step, in the browser   │
+                                                             └──────────────────────────────────────────┘
+```
+
+* The backend's code is never changed. The tracer is injected through `PYTHONPATH`, and the agent only
+  uses the standard library, so nothing is installed into the backend's virtualenv.
+* The collector is a separate process with its own venv (`venv/`: psycopg for EXPLAIN). Traces live in
+  SQLite under `data/`.
+* The UI is served by the collector and talks to it with `fetch` (REST) and `EventSource` (live updates).
+* AI features call the local `claude` CLI (your Claude subscription), never the paid API.
+
+## Files
+
+| Path | What it is |
+|---|---|
+| `bin/tracer` | Shell wrapper: runs `python -m tracer …` with the tracer's venv (or `$TRACER_PYTHON`). |
+| `tracer/__main__.py` | CLI: `serve` starts the collector; `run -- <cmd>` starts the backend with the agent. |
+| `tracer/boot/sitecustomize.py` | Auto-imported by Python at startup (it's on `PYTHONPATH`); installs the agent, then runs any `sitecustomize` it shadows. |
+| `tracer/agent.py` | In-process agent: hooks Django, records the trace, posts it to the collector. |
+| `tracer/collector/server.py` | Collector: `App` (state, background workers) and the HTTP handler (all `/api/*` routes, SSE, static UI). |
+| `tracer/collector/store.py` | SQLite storage: requests, variable values, AI summaries, EXPLAIN plans, chats, models. |
+| `tracer/collector/explain.py` | Read-only EXPLAIN / EXPLAIN ANALYZE and index lookups against the backend's PostgreSQL. |
+| `tracer/collector/analysis.py` | Tables and operations from SQL, duplicate / N+1 groups, plan facts. |
+| `tracer/collector/checks.py` | "Things to look at": findings with severity, from one trace. |
+| `tracer/collector/ai.py` | Everything written by Claude: function breakdowns, endpoint and table summaries, walkthroughs, code comments, questions, chats. |
+| `tracer/collector/definition.py` | Static "go to definition" over the project's own Python files. |
+| `tracer/collector/markdown.py` | Markdown export of an endpoint. |
+| `tracer/ui/index.html` | Page skeleton: top bar, request list, detail area, code panel (`#side`), Claude panel. |
+| `tracer/ui/app.js` | The whole UI in one IIFE (~4k lines), split into commented sections (see below). |
+| `tracer/ui/style.css` | Styles. Later rules deliberately override earlier ones; new rules go at the end with a comment. |
+| `../scripts/start_tracer.sh`, `stop_tracer.sh` | Start/stop the collector (7070), bajrang through the tracer (8000) and the frontend (4200) in tmux. `--lines` turns on line recording. |
+
+## 1. Getting the agent into the backend
+
+1. `bin/tracer run [--lines] -- venv/bin/python manage.py runserver` (in `__main__.cmd_run`) sets
+   `PYTHONPATH=tracer/boot:<tool root>:…` and environment variables, then `exec`s the command.
+2. Python imports `sitecustomize` at startup, finds `tracer/boot/sitecustomize.py`, which calls
+   `agent.install()`.
+3. `install()` waits for `django.core.handlers.base` to be imported (a `sys.meta_path` post-import hook),
+   then `_patch_handler` replaces `BaseHandler.get_response`. It also patches the DB cursor (to capture
+   returned rows), `http.client` (outgoing HTTP calls) and logging/warnings.
+
+Settings are environment variables read at the top of `agent.py`: `TRACER_COLLECTOR`,
+`TRACER_PROJECT_ROOT`, `TRACER_APP`, `TRACER_CALLS` (`--no-calls`), `TRACER_LINES` (`--lines`), limits
+such as `TRACER_MAX_NODES`, `TRACER_MAX_SEQ_EVENTS`, `TRACER_VALUE_*`, `TRACER_MAX_QUERIES`,
+`TRACER_MAX_ROWS`, and `TRACER_EXCLUDE` (paths not traced). `TRACER_DISABLE=1` turns the agent off.
+
+## 2. Recording one request (agent.py)
+
+`get_response` (patched) creates a `Trace`, stores it in a thread-local, and runs the original handler
+with one of two hooks for that thread:
+
+* **Calls mode** (default): `sys.setprofile(trace.profile)`. Every call into a *project file* (under the
+  project root, not in venv/site-packages/migrations) becomes a node in a call tree.
+* **Lines mode** (`--lines`): `sys.settrace(trace.global_trace)`, returning `local_trace` for project
+  frames only. On top of the call tree it records each executed line, the variables each line changed,
+  and full values.
+
+SQL comes from a Django `execute_wrapper` (`_query_wrapper`): SQL text, params, duration, the project
+stack that ran it, the call-tree node it ran in, and (through the patched cursor) the first rows returned.
+
+### The call tree node
+
+```js
+{ id, fn: "OnboardingSubscription.get", file: "erp/viewsets.py", line /* def line */,
+  t0, t1 /* ms since request start */, children: [...], q: [/* query indexes */],
+  call_line,   // the caller's line that made this call
+  // lines mode only:
+  call_seq,    // the request-wide step number just before this call started
+  seq: [[line, step], ...],    // every executed line, in order, with its request-wide step number
+  lines: [[line, {var: short value} | null], ...],   // what each line changed ("return", "raised" too)
+  hits: {line: count}, args: {...},
+  values: [[line, name, fullValue], ...] }  // moved to the var_values table by the collector
+```
+
+**Steps** are the backbone of the code viewer: every executed project line gets the next number in
+`trace.seq` (request-wide), so "step 12" means the 12th line that ran. A function's lines are in its
+node's `seq`; `call_line` / `call_seq` connect a call to the caller's line and step.
+
+When the request finishes, `_build_payload` assembles the trace (request, resolver/view location,
+response, queries, calls, HTTP calls, logs, memory, user, `project_root`, `lines_recorded`, `seq_total`)
+and `_send` queues it. A daemon thread (`_sender_loop`) posts it to `/api/ingest`, so the request is never
+slowed by the network. If the collector is down, traces are dropped with a warning every 30 s.
+
+On the first traced request, `_register_once` sends a `register` message: database settings (the
+password only if the collector is on localhost, kept in memory only) and the Django model registry.
+
+Sensitive data: auth/cookie headers and keys like password/token/otp are redacted (`_redact`), bodies are
+capped (`MAX_BODY`), and values are size-limited.
+
+## 3. The collector (collector/server.py)
+
+`serve()` builds an `App` and a `ThreadingHTTPServer`. `App` holds:
+
+* `store` (SQLite), `explainer`, the AI classes (`Summarizer`, `TableSummarizer`, `Walkthroughs`,
+  `CodeComments`, `Asks`, `Chats`).
+* `hub`: publishes server-sent events to every open UI (`/api/events`).
+* `agents`: connected backends (project root, databases).
+* Background workers: one for automatic EXPLAIN of each new request's queries, one for automatic
+  endpoint and table summaries (queued per request, done once per endpoint/table).
+
+**Ingest** (`_ingest`): `register` → explainer and models are stored; `request` → `store.add_request`,
+then SSE `request` to the UIs, then the EXPLAIN and summary queues.
+
+### Storage (store.py, `data/traces.db`)
+
+| Table | Holds |
+|---|---|
+| `requests` | One row per trace: summary columns for the list plus the whole payload as JSON. |
+| `var_values` | Full variable values, split out of the payload (read per variable by `/var`). |
+| `explains`, `plan_cache`, `table_stats` | EXPLAIN plans per query, per SQL template, and table sizes. |
+| `ai_summaries` | Everything Claude wrote, keyed by content (e.g. `fn2:` + hash of a function's source, `cmt1:` for comments), so it's reused until the code changes. |
+| `models` | Django models per app (for table summaries and the Tables tab). |
+| `asks`, `chats`, `chat_parts` | Questions about lines and whole-request chats. |
+
+### API routes
+
+All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (comments, chat, ask) and `/open` need the header `X-Tracer: 1`, so another web page can't trigger them.
+
+| Route | Purpose |
+|---|---|
+| `POST /ingest` | From the agent. |
+| `GET /events` | SSE: `hello`, `request`, `deleted`, `cleared`, `agent`, `findings`, `endpoint_summary`, `table_summary`. |
+| `GET /status` | Apps and connected agents. |
+| `GET /requests`, `DELETE /requests` | List (filters) / clear. |
+| `GET /requests/<id>` , `DELETE` | Full trace with analysis and findings / delete one. |
+| `GET /endpoints`, `/endpoint-summary`, `/endpoints/export.md` | Endpoints view and its summaries. |
+| `/requests/<id>/tables`, `/explain/<n>` | Tables touched; EXPLAIN (ANALYZE opt-in) of one query. |
+| `/requests/<id>/source?file=` | A project file's text plus which lines ran. |
+| `/requests/<id>/tree` | The project's file list for the explorer. |
+| `/requests/<id>/definition`, `/var`, `/open` | Go to definition; a variable's full values; open in VS Code. |
+| `/requests/<id>/ai`, `/walkthrough`, `/comments?file=`, `/table-summaries` | AI: function breakdown, walkthrough, code comments, table summaries (GET = cached, POST = write). |
+| `/requests/<id>/ask`, `/chat`, `/chat/part` | Questions about a line; whole-request chat and what each context part sends. |
+| `/requests/<id>/export.json`, `/export.md` | Exports. |
+
+Anything else serves a file from `tracer/ui` (falling back to `index.html`).
+
+**File safety** (`resolve_file`): only files inside the project root, never in skipped folders (venv,
+.git, node_modules, …) and never files that usually hold secrets (`.env*`, keys, `*secret*`,
+`*credential*`); those are listed in the explorer but not shown. Files over 2 MB or binary aren't served.
+
+**EXPLAIN safety** (explain.py): every statement runs in a read-only transaction that is rolled back;
+plain EXPLAIN never executes the query; ANALYZE only for SELECT.
+
+**AI** (ai.py): `Summarizer._call` runs `claude -p` with a system prompt and a JSON schema, no tools,
+safe mode, in an empty temp folder; only text the tracer builds is sent (function sources, call outline,
+table names, and for walkthroughs/chats the recorded values the user chose). Model: `TRACER_AI_MODEL`
+(default `sonnet`); timeout `TRACER_AI_TIMEOUT`.
+
+## 4. The UI (tracer/ui)
+
+No framework and no build: `app.js` is one IIFE. Global state lives in two objects:
+
+* `state`: the current view, filters, request list, the open request (`state.detail`), the active tab,
+  and per-request caches (`ai`, `walk`, `chats`, …).
+* `side`: the code panel: request (`reqId`, `trace`), `file`, `line`, `seq` (current step), `node`
+  (current call), `ret` (a return stop, see below), `part` (showing chat context text instead of code),
+  `cache` (file sources), `history`, `keepY` / `stackMoved` (scroll hand-off for stacking).
+
+Routing is the URL hash (`#/requests/<id>/<tab>`). New traces arrive over SSE and are prepended to the
+list. UI preferences are saved in `localStorage` under `tracer.*` (`sideW`, `treeW`, `treeOpen`, `listW`,
+`listCollapsed`, `topCollapsed`, `valsOpen`, `valsW`, `askH`, `sqlH`, `sqlAuto`, `stackCalls`,
+`comments`, `walkSpeed`, `walkOpenCode`, `chatParts`).
+
+### Sections of app.js (search for the comment banners `// ----`)
+
+utils · file links · side panel (source viewer) · code comments · SQL panel · stacked calls · highlight
+matching words · variable values column · full width · file explorer · request list · SQL helpers · call
+tree helpers · data loading · list · detail · overview · where the API is defined · files this API
+touches · things to look at · run all AI · API summary · SQL tab · tables tab · table summaries ·
+flowchart (+ overlay, tooltips) · call tree · walkthrough · walkthrough player · ask Claude · http ·
+endpoints view · top-level wiring.
+
+### Trace index
+
+`traceIndex(d)` walks the call tree once (cached on the trace as `d._idx`) and returns:
+`parents` (node id → parent node), `steps[n] = {node, line}`, `fileSeq` (file → line → steps that ran
+it), `callsFrom` (file → line → calls made from that line), `total`. Nearly every code-panel feature
+reads from it; `sideIdx()` returns it for the panel's request.
+
+### Code panel: drawing a file
+
+`openSide(reqId, file, line, opts)` loads the source (`/source`, cached in `side.cache`), draws it
+(`renderSideFile`), then `markSide()` marks the current step and refreshes everything that depends on it.
+
+* `buildSrc` makes one `.src` element with a `.src-line` row per line: line number (`.ln`, with the
+  rounded call arrow `callIcon` on lines in `callsFrom`), step cell (`.seq-cell`), highlighted code
+  (`highlightPython`, which also tags calls as `.py-call` and assigned names as `.py-var`).
+* Speed for big files: highlighted lines are cached (`hlCache`), drawn files are kept as detached
+  elements (`srcDom`, the 8 most recent) and swapped back in, the biggest files of a request are drawn
+  ahead of time when the browser is idle (`prefetchSources`), rows use `content-visibility: auto` (every
+  row is exactly one line tall, so off-screen rows keep exact space without being laid out), and step
+  cells are written for the whole file once, then only for the lines that change (`markSide`,
+  `fitSeqColumn(cells)`). A loader (`sideLoading`) shows while a file is fetched or first drawn.
+* `markJump` boxes (`mark.jump`) what on the current line takes the next step to another file: the
+  call (`callNames`: a method's name, a class name for `__init__`), the first call on the line when the
+  callee is reached through a library, or `return`.
+
+### Stepping (Next / Prev)
+
+`goStep(n)` moves to recorded step n (same file: `markSide` + scroll; other file: `openSide`). `stepBy`
+(the header's Next/Prev) adds **return stops**: the recorder has no step for "back on the calling line"
+after a function returns, so `returnStops(n, m)` computes, between step n and step m, one stop per
+calling line execution comes back through (each shows the step that made the call). `side.ret =
+{after, k, from}` marks that the panel is on such a stop; `goRetStop` shows one; `nextPos()` says where
+Next goes (used by `markJump`). Step out (`stepOut`) and step into (`stepInto`, Ctrl+click) use
+`call_line` / `call_seq`.
+
+### Stacked calls
+
+With **Stack calls** on, `paintStack()` (called from `markSide`) shows each caller under the current
+viewer:
+
+* `callChain()` is the chain of calls from the endpoint's code (`viewNode`) to the current step;
+  every frame but the last becomes a card in `#side-stack`; the live viewer is `#side-layer`.
+* Cards are read-only copies drawn by `fillStackCard` (cached per file in `cardDom`). Each newer viewer
+  covers its caller up to the caller's line numbers (`placeStack` measures them) and opens one path bar
+  lower (`ty`); the live viewer's path bar is `#stack-path`. The header (`.side-head`) stays on the
+  original viewer and keeps its file.
+* Nothing under your eyes moves: `noteLive` records where the live view shows each line
+  (`liveScroll`); a new card is anchored so the same line sits at the same screen position; on step out,
+  `side.keepY` + `applyKeepY` put the caller's code where its card had it.
+* Motion: entering fades `#side-layer` in with the Web Animations API (opacity 0 → 0.95, its clock starts
+  after the new code is laid out); leaving draws a temporary `.stack-leave` copy (`leaveCard`) and fades it
+  out. Only the top viewer is translucent.
+
+### Other code-panel parts
+
+* **SQL panel** (`syncSqlPanel`, `lineQueries`): the queries the current line ran; Auto SQL opens it.
+* **Values column** (`renderVals`, `/var`): every value a variable had in that call.
+* **Comments** (`paintComments`, `insertCommentRows`, `/comments`): Claude's comments as extra rows
+  without line numbers; cards insert the same rows so lines align.
+* **Explorer** (`revealInTree`, `/tree`): read-only project tree following the viewer.
+
+### Walkthrough and its player
+
+The walkthrough (`/walkthrough`) is written by Claude as sections per call node with lines that point at
+code lines. `walkPlan(d)` maps each walkthrough line to the step it ran as. The player (`walkPlay` state,
+`tickWalk` every 100 ms) moves through `walkStops()`: per walkthrough line with the code panel closed;
+per code line in execution order with it open, including return stops (`rid`) so play comes back to the
+calling line like Next does. `syncWalkToCode` moves the code panel.
+
+## Working on it
+
+* UI-only change: reload the page. Collector or agent change: `../scripts/stop_tracer.sh` then
+  `../scripts/start_tracer.sh --lines`.
+* To test without touching the running services (7070 / 8000 / 4200), run a second collector on a copy
+  of the data: `bin/tracer serve --port 7071 --data-dir <copy of data/>`.
+* AI calls use your Claude plan; avoid triggering them in tests (use cached results or a stub).
+* After any change, update this file and the [README](README.md).

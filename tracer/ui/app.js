@@ -83,6 +83,9 @@
     stop: svg('<rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/>'),
     trash: svg('<path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.7 8.5h6.6l.7-8.5M6.8 7v4M9.2 7v4"/>'),
     autoplay: svg('<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6.5 5.6v4.8L10.4 8z" fill="currentColor"/>'),
+    layers: svg('<path d="M8 2 14 5 8 8 2 5z"/><path d="M2 8l6 3 6-3M2 11l6 3 6-3"/>'),
+    db: svg('<ellipse cx="8" cy="3.8" rx="5" ry="1.8"/><path d="M3 3.8v8.4c0 1 2.2 1.8 5 1.8s5-.8 5-1.8V3.8M3 8c0 1 2.2 1.8 5 1.8S13 9 13 8"/>'),
+    comment: svg('<path d="M2.5 3.5c0-.6.4-1 1-1h9c.6 0 1 .4 1 1v6c0 .6-.4 1-1 1H7l-3 2.5V10.5h-.5c-.6 0-1-.4-1-1z"/><path d="M5 5.5h6M5 7.8h4"/>'),
     eye: svg('<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
   };
   const isProjectFile = (f) => !!f && !f.startsWith("/") && !f.startsWith("<");
@@ -205,63 +208,262 @@
     }
     if ("seq" in opts) side.seq = opts.seq;
     if ("node" in opts) side.node = opts.node;
+    side.ret = opts.ret || null;
     if (side.part) { side.part = null; $("#side").classList.remove("showing-part"); $("#side-vsc").disabled = false; if (ask.mode === "req") renderParts(state.chats[ask.reqId]); }
     Object.assign(side, { reqId, file, line });
     if (side.valsOpen && side.vals && side.vals.reqId !== reqId) { side.vals = null; renderVals(); }
     showSide();
     revealInTree(file);
-    $("#side-file").textContent = `${file}:${line}`;
-    $("#side-file").title = file;
+    if (!$("#side").classList.contains("stacked")) { $("#side-file").textContent = `${file}:${line}`; $("#side-file").title = file; }
     const body = $("#side-body");
     const key = reqId + "|" + file;
     if (!side.cache[key]) {
-      $("#side-note").textContent = "";
-      body.innerHTML = '<div class="spinner" style="padding:16px">Loading…</div>';
+      if (body.querySelector(".src")) sideLoading(true);  // keep the code in view under a loader while the file comes
+      else { $("#side-note").textContent = ""; body.innerHTML = '<div class="spinner" style="padding:16px">Loading…</div>'; }
       try { side.cache[key] = await api(`/api/requests/${reqId}/source?` + qs({ file })); }
-      catch (e) { body.innerHTML = `<div class="error-box" style="margin:12px">${esc(e.message)}</div>`; delete body.dataset.key; return; }
+      catch (e) { sideLoading(false); body.innerHTML = `<div class="error-box" style="margin:12px">${esc(e.message)}</div>`; delete body.dataset.key; return; }
       if (side.file !== file || side.reqId !== reqId) return;
     }
-    if (body.dataset.key !== key) renderSideFile(key);
+    if (body.dataset.key !== key && !srcDom.has(key) && side.cache[key].text.length > 60000) {
+      // a big file drawn for the first time: show the loader for a frame first, so the wait is visible
+      sideLoading(true);
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+      if (side.file !== file || side.reqId !== reqId) return;
+    }
+    sideLoading(false);
+    if (body.dataset.key !== key) { renderSideFile(key); paintComments(); }
+    prefetchSources(reqId);
+    paintCommentsBtn();
+    if (showComments && !cmts[key]) loadComments(reqId, file);
     markSide();
-    requestAnimationFrame(() => { const el = document.getElementById("src-" + (side.seq ? stepLine() : line)); if (el) el.scrollIntoView({ block: "center" }); });
+    requestAnimationFrame(() => { const at = side.seq ? stepLine() : line; if (applyKeepY(at)) return; const el = document.getElementById("src-" + at); if (el) el.scrollIntoView({ block: "center" }); });
   }
 
+  // Load every file this request ran in the background, so stepping into another file shows it at once.
+  const prefetched = new Set();
+  async function prefetchSources(reqId) {
+    const idx = side.trace && side.trace.id === reqId ? traceIndex(side.trace) : null;
+    if (!idx || prefetched.has(reqId)) return;
+    prefetched.add(reqId);
+    for (const file of idx.fileSeq.keys()) {
+      const k = reqId + "|" + file;
+      if (side.cache[k] || !isProjectFile(file)) continue;
+      try { side.cache[k] = await api(`/api/requests/${reqId}/source?` + qs({ file })); } catch { /* opened on demand instead */ }
+    }
+    // draw the request's biggest files ahead of time, a file per idle moment, so stepping into them is quick
+    const idle = window.requestIdleCallback || ((f) => setTimeout(f, 50));
+    const big = [...idx.fileSeq.keys()].map((f) => reqId + "|" + f).filter((k) => side.cache[k]?.text.length > 20000)
+      .sort((a, b) => side.cache[b].text.length - side.cache[a].text.length).slice(0, SRC_DOM_MAX - 1);
+    const next = () => {
+      const k = big.shift();
+      if (!k || side.reqId !== reqId) return;
+      if (!srcDom.has(k) && $("#side-body").dataset.key !== k) srcDom.set(k, buildSrc(k));
+      idle(next);
+    };
+    idle(next);
+  }
   const sideIdx = () => (side.trace && side.trace.id === side.reqId ? traceIndex(side.trace) : null);
   const stepLine = () => { const st = sideIdx()?.steps[side.seq]; return st ? st.line : side.line; };
 
+  // Drawn code views, kept per file so going back to a file (or into one drawn ahead of time) doesn't
+  // highlight and lay out thousands of lines again. The few most recent are kept.
+  const SRC_DOM_MAX = 8, srcDom = new Map();  // "reqId|file" -> .src element
+  const hlCache = new Map();                  // "reqId|file|kind" -> highlighted lines
+  function highlighted(key, kind, make) {
+    const k = key + "|" + kind;
+    if (!hlCache.has(k)) { hlCache.set(k, make()); if (hlCache.size > 24) hlCache.delete(hlCache.keys().next().value); }
+    return hlCache.get(k);
+  }
   function renderSideFile(key) {
-    const src = side.cache[key], file = side.file, idx = sideIdx();
+    clearMatches();
+    const body = $("#side-body");
+    const old = body.querySelector(".src");
+    if (old && body.dataset.key && !body.dataset.key.startsWith("part:")) srcDom.set(body.dataset.key, old);  // keep it for later
+    let el = srcDom.get(key);
+    srcDom.delete(key);
+    if (!el) el = buildSrc(key);
+    while (srcDom.size > SRC_DOM_MAX) srcDom.delete(srcDom.keys().next().value);
+    body.dataset.key = key;
+    body.replaceChildren(el);
+    markPicked();
+  }
+  // Line-number column: room for the numbers and, before them, the arrow on lines that call a function.
+  const lnWidth = (count) => `calc(${String(count).length}ch + 28px)`;
+  const CALL_ICON = '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h5a2.75 2.75 0 0 1 0 5.5H3.5"/><path d="M5 6.8 3.2 8.5 5 10.2"/></svg>';
+  function callIcon(list) {
+    const fns = [...new Set((list || []).map((c) => shortFn(c.fn)))];
+    return `<span class="call-ic" title="Goes into ${esc(fns.slice(0, 4).join(", "))}${fns.length > 4 ? ", …" : ""} and comes back to this line">${CALL_ICON}</span>`;
+  }
+  function buildSrc(key) {
+    const src = side.cache[key], file = key.slice(key.indexOf("|") + 1), idx = sideIdx();
     const seqs = idx && idx.fileSeq.get(file);
     const ran = seqs ? Object.fromEntries([...seqs].map(([l, list]) => [l, list.length])) : (src.ran || {});
     const calls = (idx && idx.callsFrom.get(file)) || new Map();
     const names = new Map([...calls].map(([l, list]) => [l, new Set(list.flatMap(callNames))]));
-    const lines = highlightPython(src.text, /\.py$/.test(file), names, fileVarNames(file));
+    const lines = highlighted(key, "live", () => highlightPython(src.text, /\.py$/.test(file), names, fileVarNames(file)));
     const digits = String(idx ? idx.total : 0).length;
-    clearMatches();
-    const body = $("#side-body");
-    body.dataset.key = key;
-    body.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:calc(${String(lines.length).length}ch + 14px)">${lines.map((h, i) => {
+    const box = document.createElement("div");
+    box.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:${lnWidth(lines.length)}">${lines.map((h, i) => {
       const n = i + 1;
-      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${n}</span><span class="seq-cell"></span><span class="code">${h || " "}</span></div>`;
+      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${calls.has(n) ? callIcon(calls.get(n)) : ""}${n}</span><span class="seq-cell"></span><span class="code">${h || " "}</span></div>`;
     }).join("")}</div>`;
-    markPicked();
+    return box.firstElementChild;
+  }
+  // A loader over the code panel while a file is fetched or drawn; the code under it stays in view.
+  function sideLoading(on) {
+    const el = $("#side-loading");
+    if (el) el.classList.toggle("on", on);
+  }
+
+  // ---------------------------------------------------------------- code comments
+  // Comments from Claude shown above code lines (like an IDE's inline hints): an overview on each function
+  // that ran, and what its loops and unclear variables mean. They're extra rows with no line number, so the
+  // file's own line numbers carry on unchanged. Written on demand per file (Comments button), cached per function.
+  let showComments = localStorage.getItem("tracer.comments") === "1";
+  const cmts = {};            // "reqId|file" -> { comments: { line: [text] }, total, missing, … }
+  const cmtBusy = new Set();  // "reqId|file" being written
+  const cmtKey = () => side.reqId + "|" + side.file;
+  function paintCommentsBtn() {
+    const b = $("#side-comments");
+    if (!b) return;
+    const st = cmts[cmtKey()], busy = cmtBusy.has(cmtKey());
+    b.setAttribute("aria-pressed", String(showComments));
+    b.disabled = busy || !!side.part;
+    b.innerHTML = (busy ? '<span class="spinner-inline"></span>' : ICONS.comment) + `<span>${busy ? "Writing…" : "Comments"}</span>`;
+    b.title = busy ? "Claude is writing comments for the functions in this file that ran…"
+      : showComments ? "Hide the comments"
+      : st && st.missing ? "Write comments that explain the functions in this file that ran (by Claude Code, counts toward your plan) and show them"
+      : "Show comments that explain the functions in this file that ran";
+  }
+  async function loadComments(reqId, file) {
+    try { cmts[reqId + "|" + file] = await api(`/api/requests/${reqId}/comments?` + qs({ file })); } catch { return; }
+    if (side.reqId === reqId && side.file === file) { paintComments(); paintCommentsBtn(); }
+  }
+  async function writeComments(reqId, file) {
+    const key = reqId + "|" + file;
+    if (cmtBusy.has(key)) return;
+    cmtBusy.add(key);
+    paintCommentsBtn(); paintComments();
+    try { cmts[key] = await api(`/api/requests/${reqId}/comments?` + qs({ file }), { method: "POST", headers: { "X-Tracer": "1" } }); }
+    catch (e) { cmts[key] = { ...(cmts[key] || {}), error: e.message }; }
+    cmtBusy.delete(key);
+    if (cmts[key].error) toast("Couldn't write comments: " + cmts[key].error, true);
+    if (state.detail?.id === reqId) aiNeeds(state.detail).then(() => paintRunAllBtn(state.detail));
+    if (side.reqId === reqId && side.file === file) { paintComments(); paintCommentsBtn(); }
+  }
+  $("#side-comments").onclick = async () => {
+    if (!side.reqId || side.part) return;
+    showComments = !showComments;
+    localStorage.setItem("tracer.comments", showComments ? "1" : "0");
+    paintCommentsBtn(); paintComments();
+    if (!showComments) return;
+    const reqId = side.reqId, file = side.file;
+    if (!cmts[reqId + "|" + file]) await loadComments(reqId, file);
+    const st = cmts[reqId + "|" + file];
+    if (st && st.missing > 0 && !st.generating) writeComments(reqId, file);
+    else if (st && !st.total) toast("No function in this file ran in this request, so there's nothing to comment.");
+  };
+  new ResizeObserver(() => { const b = $("#side-body"); b.style.setProperty("--cmt-w", b.clientWidth + "px"); }).observe($("#side-body"));
+  // Comment rows above their lines; rowAt(n) gives line n's row. Shared by the code view and caller cards.
+  function insertCommentRows(want, rowAt) {
+    for (const [ln, texts] of Object.entries(want)) {
+      let row = rowAt(+ln);
+      if (!row) continue;
+      // a function's overview goes above its decorators, like an IDE does
+      if (/^\s*(async\s+)?def\s/.test(row.querySelector(".code").textContent)) {
+        for (let n = +ln - 1, up = rowAt(n); up && /^\s*@/.test(up.querySelector(".code").textContent); up = rowAt(--n)) row = up;
+      }
+      const indent = (row.querySelector(".code").textContent.match(/^[ \t]*/)[0]).replace(/\t/g, "    ").length;
+      row.insertAdjacentHTML("beforebegin", texts.map((t) =>
+        `<div class="src-cmt"><span class="ln"></span><span class="seq-cell"></span><span class="code" style="--ind:${indent}ch"><span class="cmt-text"><span class="cmt-mark">#</span> ${esc(t)}</span></span></div>`).join(""));
+    }
+  }
+  function paintComments() {
+    const body = $("#side-body"), src = body.querySelector(".src");
+    if (!src || side.part) return;
+    const key = cmtKey(), st = cmts[key], busy = cmtBusy.has(key);
+    const want = showComments && st?.comments ? st.comments : {};
+    // keep the line at the top of the view where it is while comment rows come and go
+    const top0 = body.getBoundingClientRect().top;
+    const anchor = [...src.querySelectorAll(".src-line")].find((r) => r.getBoundingClientRect().bottom > top0);
+    const y0 = anchor?.getBoundingClientRect().top;
+    src.querySelectorAll(".src-cmt, .cmt-note").forEach((x) => x.remove());
+    body.style.setProperty("--cmt-w", body.clientWidth + "px");  // comments wrap within the visible width
+    insertCommentRows(want, (n) => document.getElementById("src-" + n));
+    if (showComments && st && (busy || st.missing > 0)) {
+      src.insertAdjacentHTML("afterbegin", `<div class="cmt-note">${busy ? '<span class="spinner-inline"></span> Claude is writing comments for the functions in this file that ran…'
+        : `${st.missing} function${st.missing === 1 ? "" : "s"} in this file that ran ${st.missing === 1 ? "has" : "have"} no comments yet. <button type="button" class="ghost cmt-write">Write comments</button>`}</div>`);
+      src.querySelector(".cmt-write")?.addEventListener("click", () => writeComments(side.reqId, side.file));
+    }
+    if (anchor && y0 != null) body.scrollTop += anchor.getBoundingClientRect().top - y0;
   }
 
   // Update the step markers: sequence numbers on every line that ran, the current step, the target line.
+  // When the next step is in another file, mark what on this line takes it there: the call (a class name for
+  // its __init__), or the return that goes back to the caller.
+  function markJump(body, idx, cur, curLine) {
+    body.querySelectorAll("mark.jump").forEach((m) => m.replaceWith(...m.childNodes));
+    body.querySelectorAll(".src-line.jumps").forEach((r) => { r.classList.remove("jumps"); r.removeAttribute("title"); });
+    const next = cur && curLine && nextPos();
+    if (!next || next.node.file === cur.node.file) return;
+    const row = document.getElementById("src-" + curLine), code = row?.querySelector(".code");
+    if (!code) return;
+    let c = next.node;
+    while (c && idx.parents.get(c.id) && idx.parents.get(c.id).id !== cur.node.id) c = idx.parents.get(c.id);
+    const into = c && idx.parents.get(c.id)?.id === cur.node.id;
+    const words = into ? callNames(c) : ["return", "yield"];
+    row.classList.add("jumps");
+    row.title = into ? `Next step goes into ${c.fn} (${next.node.file})` : `Next step goes back to ${next.node.file}`;
+    for (const w of words) if (wrapWord(code, w, into)) return;
+    // the function it goes into isn't named here (it's reached through a library, like Django calling the
+    // middleware chain): mark the call on this line that leads there
+    if (into) for (const m of code.textContent.matchAll(/([A-Za-z_]\w*)\s*\(/g)) if (!PY_KW.has(m[1]) && wrapWord(code, m[1], true)) return;
+  }
+  // Wrap the first whole-word match of w in the code (preferring one followed by "(" for calls) in <mark class="jump">.
+  function wrapWord(code, w, call) {
+    const re = new RegExp(`(^|[^\\w])(${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?!\\w)`, "g");
+    const hits = [];
+    const walk = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+      re.lastIndex = 0;
+      for (let m; (m = re.exec(t.data));) hits.push({ t, i: m.index + m[1].length, after: t.data.slice(m.index + m[0].length) || t.nextSibling?.textContent || walk.currentNode.parentNode.nextSibling?.textContent || "" });
+    }
+    if (!hits.length) return false;
+    const h = (call && hits.find((x) => /^\s*\(/.test(x.after))) || hits[0];
+    const r = document.createRange();
+    r.setStart(h.t, h.i); r.setEnd(h.t, h.i + w.length);
+    const mark = document.createElement("mark");
+    mark.className = "jump";
+    r.surroundContents(mark);
+    return true;
+  }
   function markSide() {
     const idx = sideIdx(), file = side.file, body = $("#side-body");
     const seqs = idx && idx.fileSeq.get(file);
     const cur = side.seq && idx?.steps[side.seq];
     const curLine = cur && cur.node.file === file ? cur.line : null;
     body.querySelectorAll(".src-line.step, .src-line.target").forEach((el) => el.classList.remove("step", "target"));
-    if (seqs) for (const [line, list] of seqs) {
-      const cell = body.querySelector(`#src-${line} .seq-cell`);
-      if (cell) cell.innerHTML = seqCellHTML(list, line === curLine ? side.seq : null);
+    const srcEl = body.querySelector(".src");
+    if (seqs && srcEl) {
+      const fresh = srcEl.dataset.seqs !== side.reqId, changed = [];
+      const paint = (line) => {
+        const list = seqs.get(line), cell = list && body.querySelector(`#src-${line} .seq-cell`);
+        if (cell) { cell.innerHTML = seqCellHTML(list, line === curLine ? side.seq : null); changed.push(cell); }
+      };
+      if (fresh) for (const line of seqs.keys()) paint(line);
+      else {
+        const was = +srcEl.dataset.active || 0;
+        if (was) paint(was);
+        if (curLine && curLine !== was) paint(curLine);
+      }
+      srcEl.dataset.seqs = side.reqId;
+      srcEl.dataset.active = curLine || "";
+      fitSeqColumn(fresh ? null : changed);
     }
-    fitSeqColumn();
+    markJump(body, idx, cur, curLine);
     const target = document.getElementById("src-" + (curLine || side.line));
     if (target) target.classList.add(curLine ? "step" : "target");
-    $("#side-file").textContent = `${file}:${curLine || side.line}`;
+    if (!$("#side").classList.contains("stacked")) { $("#side-file").textContent = `${file}:${curLine || side.line}`; $("#side-file").title = file; }
     $("#side-out").disabled = !canStepOut();
     $("#side-prev").disabled = $("#side-next").disabled = !(idx && idx.total);
     const ranCount = seqs ? seqs.size : Object.keys(side.cache[side.reqId + "|" + file]?.ran || {}).length;
@@ -276,7 +478,7 @@
       inp.placeholder = "–";
       inp.style.width = Math.max(2, String(idx.total).length) + 1 + "ch";
       stepEl.querySelector(".step-of").textContent = `/${idx.total}`;
-      stepEl.querySelector(".step-fn").textContent = cur ? ` · ${fnName}` : "";
+      stepEl.querySelector(".step-fn").textContent = cur ? ` · ${fnName}${side.ret ? ` · back from ${String(side.ret.from.fn).split(".").pop()}` : ""}` : "";
       stepEl.title = cur ? `Step ${side.seq} of ${idx.total}, in ${cur.node.fn}` : `${idx.total} steps in this request`;
     } else stepEl.innerHTML = "";
     // Only notes that matter here: how to get step data, or that nothing in this file ran.
@@ -284,12 +486,344 @@
       : !ranCount ? "No line of this file ran in this request."
       : seqs ? ""
       : `<span class="ran-swatch"></span> ${ranCount} line${ranCount === 1 ? "" : "s"} ran (recorded before step numbers were added; call the endpoint again to get them)`;
+    syncSqlPanel();
+    paintStack();
   }
 
+  // ---------------------------------------------------------------- SQL panel (bottom of the code panel)
+  // Shows the SQL the current line ran, with what came back. Opens from the SQL tab at the bottom, or by itself
+  // on lines that ran SQL when "Auto SQL" is on; a panel that opened by itself closes again on the next line
+  // without SQL.
+  let sqlAuto = localStorage.getItem("tracer.sqlAuto") === "1";
+  const sqlp = { open: false, auto: false };
+  function paintSqlAutoBtn() {
+    const b = $("#side-sqlauto");
+    b.setAttribute("aria-pressed", String(sqlAuto));
+    b.title = sqlAuto ? "On: the SQL panel opens by itself on lines that ran SQL, and closes after them (click to turn off)" : "Open the SQL panel by itself on lines that ran SQL (while playing the walkthrough or stepping)";
+  }
+  $("#side-sqlauto").innerHTML = ICONS.db + "<span>Auto SQL</span>";
+  $("#sqlp-logo").innerHTML = ICONS.db;
+  paintSqlAutoBtn();
+  $("#side-sqlauto").onclick = () => {
+    sqlAuto = !sqlAuto;
+    localStorage.setItem("tracer.sqlAuto", sqlAuto ? "1" : "0");
+    paintSqlAutoBtn();
+    toast(sqlAuto ? "The SQL panel will open on lines that ran SQL." : "The SQL panel won't open by itself.");
+    syncSqlPanel();
+  };
+  // The SQL the current step ran: statements started from this line of this call. When the line ran several
+  // times, the k-th run gets its share of the statements in order (exact when each run made the same number).
+  function lineQueries() {
+    const t = side.trace;
+    if (!t || t.id !== side.reqId || !(t.queries || []).length || side.part) return null;
+    const idx = sideIdx(), st = side.seq && idx?.steps[side.seq];
+    const file = st ? st.node.file : side.file, line = st ? st.line : side.line;
+    const all = t.queries.filter((q) => q.stack?.[0]?.[0] === file && q.stack[0][1] === line && (!st || q.node == null || q.node === st.node.id));
+    if (!st || !all.length) return { list: all, line, file, note: "" };
+    const runs = (st.node.seq || []).filter(([l]) => l === line).map(([, q]) => q), k = runs.indexOf(side.seq);
+    if (runs.length <= 1 || k < 0) return { list: all, line, file, note: "" };
+    if (all.length % runs.length === 0) {
+      const per = all.length / runs.length;
+      return { list: all.slice(k * per, k * per + per), line, file, note: `Run ${k + 1} of ${runs.length} of this line.` };
+    }
+    return { list: all, line, file, note: `This line ran ${runs.length} times and ran ${all.length} SQL statement${all.length === 1 ? "" : "s"} in all; they can't be matched to single runs, so all are shown.` };
+  }
+  function syncSqlPanel() {
+    const panel = $("#sqlp"), tab = $("#sql-tab"), lq = lineQueries();
+    const has = !!(lq && lq.list.length);
+    if (!lq) { panel.classList.add("hidden"); tab.classList.add("hidden"); sqlp.open = false; return; }
+    if (!sqlp.open && sqlAuto && has) { sqlp.open = true; sqlp.auto = true; }
+    else if (sqlp.open && sqlp.auto && !has) sqlp.open = false;  // opened by itself: close once past the SQL
+    panel.classList.toggle("hidden", !sqlp.open);
+    tab.classList.toggle("hidden", sqlp.open);
+    tab.innerHTML = ICONS.db + (has ? ` SQL <span class="sql-tab-n">${lq.list.length}</span>` : " SQL");
+    tab.classList.toggle("has-sql", has);
+    tab.title = has ? `This line ran ${lq.list.length} SQL statement${lq.list.length === 1 ? "" : "s"}: show ${lq.list.length === 1 ? "it" : "them"}` : "Show the SQL panel (this line ran no SQL)";
+    if (sqlp.open) renderSqlPanel(lq);
+  }
+  function renderSqlPanel(lq) {
+    $("#sqlp-where").textContent = `${lq.file}:${lq.line}` + (lq.list.length ? ` · ${lq.list.length} statement${lq.list.length === 1 ? "" : "s"}` : "");
+    const body = $("#sqlp-body");
+    if (!lq.list.length) { body.innerHTML = '<div class="vals-empty">This line ran no SQL.</div>'; return; }
+    body.innerHTML = (lq.note ? `<div class="sqlp-note">${esc(lq.note)}</div>` : "") + lq.list.map((q) => {
+      const op = q.op || String(q.sql || "").trim().split(/\s+/)[0].replace(/"/g, "").toUpperCase();
+      return `<div class="sqlp-q">
+        <div class="sqlp-sum"><span class="idx">#${q.i + 1}</span> <span class="op ${esc(op)}">${esc(op)}</span>
+          <span class="muted">${fmtMs(q.ms)}</span>
+          ${q.rows != null && q.rows >= 0 ? `<span class="muted">· ${q.rows} row${q.rows === 1 ? "" : "s"}</span>` : ""}
+          ${(q.tables || []).map((t) => `<span class="chip db">${esc(t)}</span>`).join(" ")}
+          ${q.error ? `<span class="chip bad">${esc(q.error)}</span>` : ""}
+          <a href="#" class="sqlp-open" data-q="${q.i}" title="Open this statement in the SQL tab (EXPLAIN, full call stack)">Open in SQL tab</a></div>
+        <pre class="sql">${highlightSQL(formatSQL(q.full || q.sql))}</pre>
+        ${!q.full && q.params ? `<dl class="kv"><dt>Parameters</dt><dd class="mono">${esc(q.params)}</dd></dl>` : ""}
+        ${resultHTML(q) || (q.rows != null && q.rows >= 0 ? `<div class="note">${q.rows} row${q.rows === 1 ? "" : "s"} affected.</div>` : "")}
+      </div>`;
+    }).join("");
+  }
+  $("#sql-tab").onclick = () => { sqlp.open = true; sqlp.auto = false; syncSqlPanel(); };
+  $("#sqlp-close").onclick = () => { sqlp.open = false; sqlp.auto = false; syncSqlPanel(); };
+  $("#sqlp-body").addEventListener("click", (e) => {
+    const a = e.target.closest(".sqlp-open");
+    if (!a || !state.detail || state.detail.id !== side.reqId) return;
+    e.preventDefault();
+    gotoQuery(+a.dataset.q);
+  });
+  (() => {
+    const grip = $("#sqlp-grip");
+    const saved = +localStorage.getItem("tracer.sqlH");
+    if (saved) $("#side").style.setProperty("--sql-h", saved + "px");
+    const setH = (h) => {
+      h = Math.round(Math.max(120, Math.min($("#side").clientHeight - 160, h)));
+      $("#side").style.setProperty("--sql-h", h + "px");
+      localStorage.setItem("tracer.sqlH", String(h));
+    };
+    let drag = false;
+    grip.addEventListener("pointerdown", (e) => { drag = true; grip.setPointerCapture(e.pointerId); document.body.classList.add("side-resizing"); e.preventDefault(); });
+    grip.addEventListener("pointermove", (e) => { if (drag) setH($("#side").getBoundingClientRect().bottom - e.clientY); });
+    const end = () => { drag = false; document.body.classList.remove("side-resizing"); };
+    grip.addEventListener("pointerup", end);
+    grip.addEventListener("pointercancel", end);
+    grip.addEventListener("keydown", (e) => {
+      const h = $("#sqlp").offsetHeight;
+      if (e.key === "ArrowUp") { setH(h + 40); e.preventDefault(); }
+      if (e.key === "ArrowDown") { setH(h - 40); e.preventDefault(); }
+    });
+  })();
+
+  // ---------------------------------------------------------------- stacked calls
+  // Stepping into a function opens it as a card on top of its caller instead of replacing it: each caller stays
+  // underneath, 10% further left and one header higher, so its line numbers (with the calling line marked) and
+  // file name stay in view. Starts at the endpoint's own code when the step is inside it. Click a caller's
+  // card to go back to the line where it made the call. "Stack calls" in the header turns this off.
+  let stackCalls = localStorage.getItem("tracer.stackCalls") !== "0";
+  function paintStackBtn() {
+    const b = $("#side-stackbtn");
+    b.setAttribute("aria-pressed", String(stackCalls));
+    b.title = stackCalls ? "On: each called function opens on top of the function that called it (click to turn off)" : "Stack calls: open each called function on top of the function that called it, so the caller stays in view";
+  }
+  $("#side-stackbtn").innerHTML = ICONS.layers + "<span>Stack calls</span>";
+  paintStackBtn();
+  $("#side-stackbtn").onclick = () => {
+    stackCalls = !stackCalls;
+    localStorage.setItem("tracer.stackCalls", stackCalls ? "1" : "0");
+    paintStackBtn();
+    paintStack();
+    document.getElementById("src-" + (stepLine() || side.line))?.scrollIntoView({ block: "center" });
+  };
+  // The calls leading to the current step, outermost first (the last one is the current function).
+  function callChain() {
+    const idx = sideIdx(), st = side.seq && idx?.steps[side.seq];
+    if (!st) return [];
+    const chain = [];
+    for (let n = st.node; n; n = idx.parents.get(n.id)) chain.unshift(n);
+    const v = viewNode(side.trace), vi = v ? chain.findIndex((n) => n.id === v.id) : -1;
+    return vi > 0 ? chain.slice(vi) : chain;  // the endpoint's code is the base when we're inside it
+  }
+  const shortFn = (fn) => String(fn).split(".").slice(-2).join(".");
+  // Where the live code view was for each file (scroll and screen position), so a caller's card can open
+  // exactly where you were looking, without a jump.
+  const liveScroll = new Map();  // "reqId|file" -> { top: scrollTop, y: screen top of the code }
+  const seqW = (b) => { const s = b.querySelector(".src"); return s?.classList.contains("has-seq") ? s.style.getPropertyValue("--seq-w") || "10ch" : ""; };
+  const noteLive = () => {
+    const b = $("#side-body");
+    if (!b.dataset.key || side.part || b.dataset.key !== side.reqId + "|" + side.file) return;
+    const line = side.seq ? stepLine() : side.line, row = document.getElementById("src-" + line);
+    liveScroll.set(b.dataset.key, { top: b.scrollTop, y: b.getBoundingClientRect().top, line, ly: row ? row.getBoundingClientRect().top : null,
+      cw: b.clientWidth, seqw: seqW(b) });  // comment wrap width, step column width
+  };
+  $("#side-body").addEventListener("scroll", noteLive, { passive: true });
+  function paintStack() {
+    const el = $("#side"), box = $("#side-stack");
+    const chain = stackCalls && !side.part && !el.classList.contains("hidden") ? callChain() : [];
+    const frames = chain.slice(0, -1);
+    const keys = frames.map((f, i) => side.reqId + "|" + f.id + ">" + chain[i + 1].id);
+    const cards = [...box.children];
+    let keep = 0;
+    while (keep < cards.length && keep < keys.length && cards[keep].dataset.key === keys[keep]) keep++;
+    // Stepping back out: the caller's code stays where its card showed it when it becomes the live view again.
+    if (keep === keys.length && cards.length > keys.length) {
+      const card = cards[keep], row = card.querySelector(".src-row.call");
+      if (row) side.keepY = { file: card.dataset.file, line: +card.dataset.line, y: row.getBoundingClientRect().top };
+    }
+    const pushed = keys.length > cards.length && keep === cards.length;
+    side.stackMoved = keep < cards.length || keys.length > cards.length;  // a call was entered or left: no scroll animation
+    // a caller whose card is rebuilt (it called another function) keeps its scroll position
+    const was = new Map(cards.slice(keep).map((c) => {
+      const b = c.querySelector(".stack-body"), r = b.querySelector(".src-row.call");
+      return [c.dataset.frame, { top: b.scrollTop, y: b.getBoundingClientRect().top, line: +c.dataset.line, ly: r ? r.getBoundingClientRect().top : null,
+        cw: parseFloat(b.style.getPropertyValue("--cmt-w")) || null, seqw: b.querySelector(".src")?.style.getPropertyValue("--seq-w") || "" }];
+    }));
+    cards.slice(keep).forEach((c) => c.remove());
+    // Stepping out: the viewer you leave eases away over its caller instead of vanishing.
+    const prev = side.chain || [], left = keys.length < cards.length && keep === keys.length ? prev[prev.length - 1] : null;
+    side.chain = chain;
+    if (left) leaveCard(left, el.style.getPropertyValue("--stack-x"), el.style.getPropertyValue("--stack-y"));
+    if (!frames.length) {
+      el.classList.remove("stacked");
+      if (!side.part) { $("#side-file").textContent = `${side.file}:${side.seq ? stepLine() : side.line}`; $("#side-file").title = side.file; }
+      noteLive(); return;
+    }
+    // the header belongs to the original viewer: it keeps that viewer's file, where it made its call
+    $("#side-file").textContent = `${frames[0].file}:${chain[1].call_line ?? ""}`;
+    $("#side-file").title = frames[0].file;
+    // each newer viewer opens below the path bar of the one before, so every path bar stays in view
+    const H = el.clientHeight, n = frames.length, bar = Math.min(24, n > 1 ? (H * 0.4) / (n - 1) : 24);
+    const ty = (k) => (k > 1 ? (k - 1) * bar : 0);
+    // Each newer viewer covers its caller up to the caller's line numbers, which stay in view on the left.
+    const xs = [0];
+    frames.forEach((f, i) => xs.push(xs[i] + lnColPx(f.file) + (i ? 1 : 0)));
+    el.classList.add("stacked");
+    el.style.setProperty("--stack-x", xs[frames.length] + "px");
+    el.style.setProperty("--stack-y", ty(n) + "px");
+    const cur = chain[chain.length - 1], line = side.seq ? stepLine() : side.line;
+    $("#stack-path").innerHTML = `<span class="mono">${esc(side.file)}${line ? ":" + line : ""}</span>${cur ? `<span class="stack-fn">${esc(shortFn(cur.fn))}</span>` : ""}`;
+    $("#stack-path").title = side.file;
+    for (let i = keep; i < frames.length; i++) {
+      const f = frames[i], callee = chain[i + 1];
+      const card = document.createElement("div");
+      card.className = "stack-card";
+      Object.assign(card.dataset, { key: keys[i], i, frame: f.id, file: f.file, line: callee.call_line ?? "" });
+      card.style.left = xs[i] + "px"; card.style.top = ty(i) + "px";  // placed before it's filled and anchored
+      card.title = `${f.file}:${callee.call_line ?? ""}: back to ${f.fn}, where it called ${callee.fn}`;
+      // the first caller is the original viewer (its file is in the header); each newer one has its path on top
+      card.innerHTML = (i ? `<div class="stack-head"><span class="mono">${esc(f.file)}:${callee.call_line ?? ""}</span><span class="stack-fn">${esc(shortFn(f.fn))}</span></div>` : "") + `<div class="stack-body"></div>`;
+      box.appendChild(card);
+      // the card for the function you just stepped out of keeps your scroll position; others centre the call
+      fillStackCard(card, f, callee, was.get(String(f.id)) || (pushed && i === frames.length - 1 ? liveScroll.get(side.reqId + "|" + f.file) : null));
+    }
+    box.querySelectorAll(".stack-card").forEach((card, i) => { card.style.top = ty(i) + "px"; });
+    placeStack();
+    if (pushed) {  // entering a call: the new viewer eases in over its caller
+      // A plain fade: nothing changes size or moves. Its start (hidden) applies at once, and its clock starts
+      // with the first frame drawn after the new code is laid out, so a slow file can't cut it short.
+      const layer = $("#side-layer");
+      layer.getAnimations().forEach((a) => a.cancel());
+      if (!reduceMotion.matches) layer.animate([{ opacity: 0 }, { opacity: 0.95 }], { duration: 200, easing: "ease-out", fill: "backwards" });
+    }
+    box.onclick = (e) => {
+      const card = e.target.closest(".stack-card");
+      if (!card) return;
+      const i = +card.dataset.i, f = frames[i], callee = chain[i + 1];
+      // the caller's step that made the call: its last step at or before the call
+      let at = null;
+      for (const [, q] of f.seq || []) if (callee.call_seq != null && q <= callee.call_seq) at = q;
+      if (at != null) goStep(at, true);
+      else openSide(side.reqId, f.file, callee.call_line || f.line, { nav: true });
+    };
+    noteLive();
+  }
+  // A caller's card: its file, read only, with the lines that ran and the calling line marked. It opens where
+  // the live view was (at), else with the calling line centred.
+  // Line the cards and the live viewer up so each covers the one under it up to that one's line numbers,
+  // measured from the rendered cards (estimated for a card whose file isn't drawn yet).
+  function placeStack() {
+    const el = $("#side"), cards = [...$("#side-stack").children];
+    if (!cards.length) return;
+    let x = 0;
+    cards.forEach((card) => {
+      card.style.left = x + "px";
+      const ln = card.querySelector(".src-row .ln");
+      x += ln ? ln.getBoundingClientRect().right - card.getBoundingClientRect().left : lnColPx(card.dataset.file) + (x ? 1 : 0);
+    });
+    el.style.setProperty("--stack-x", Math.round(x) + "px");
+  }
+  // Width of a file's line-number column in the code view (the left border, the numbers and their padding).
+  let chPx = 0;
+  function lnColPx(file) {
+    if (!chPx) {
+      const m = document.createElement("span");
+      m.className = "src"; m.style.cssText = "position:absolute;visibility:hidden;padding:0;min-width:0"; m.textContent = "0".repeat(100);
+      document.body.appendChild(m); chPx = m.getBoundingClientRect().width / 100 || 7.5; m.remove();
+    }
+    const text = side.cache[side.reqId + "|" + file]?.text, n = text ? text.split("\n").length : 9999;
+    return 3 + String(n).length * chPx + 28;
+  }
+  function leaveCard(node, x, y) {
+    const at = liveScroll.get(side.reqId + "|" + node.file);
+    if (!at || !side.cache[side.reqId + "|" + node.file]) return;
+    const el = document.createElement("div");
+    el.className = "stack-leave";
+    el.style.left = x || "0px"; el.style.top = y || "0px";
+    el.innerHTML = `<div class="stack-head">${$("#stack-path").innerHTML}</div><div class="stack-body" style="padding-top:${$("#side-note").offsetHeight}px"></div>`;
+    $("#side-wrap").appendChild(el);
+    fillStackCard(el, node, { call_line: at.line }, at);
+    if (reduceMotion.matches) { el.remove(); return; }
+    el.animate([{ opacity: 0.95 }, { opacity: 0 }], { duration: 180, easing: "ease-in", fill: "forwards" }).finished.then(() => el.remove(), () => el.remove());
+    setTimeout(() => el.remove(), 600);
+  }
+  const cardDom = new Map();  // drawn caller cards, reused when the same file is a caller again
+  async function fillStackCard(card, f, callee, at) {
+    const reqId = side.reqId, ck = reqId + "|" + f.file;
+    if (!side.cache[ck]) {
+      try { side.cache[ck] = await api(`/api/requests/${reqId}/source?` + qs({ file: f.file })); } catch { return; }
+    }
+    if (!card.isConnected) return;
+    const src = side.cache[ck], ran = sideIdx()?.fileSeq.get(f.file) || new Map(), callLine = callee.call_line;
+    const body = card.querySelector(".stack-body");
+    // the same columns as the code view (line, step, code), so nothing moves sideways when it becomes the live view
+    const live = at || liveScroll.get(ck), steps = !!live?.seqw;
+    const want = showComments && cmts[ck]?.comments ? cmts[ck].comments : null;
+    const dk = ck + "|" + (steps ? 1 : 0) + "|" + (want ? JSON.stringify(want).length : 0) + "|" + (live?.cw || 0);
+    let srcEl = cardDom.get(dk);
+    if (srcEl && srcEl.isConnected) srcEl = null;  // shown in another card right now
+    if (srcEl) {
+      body.replaceChildren(srcEl);
+      srcEl.querySelector(".src-row.call")?.classList.remove("call");
+      srcEl._rows[callLine - 1]?.classList.add("call");
+    } else {
+      const lines = highlighted(ck, "card", () => highlightPython(src.text, /\.py$/.test(f.file), null, null));
+      const calls = sideIdx()?.callsFrom.get(f.file) || new Map();
+      body.innerHTML = `<div class="src" style="--ln-w:${lnWidth(lines.length)}">${lines.map((h, i) => {
+        const list = ran.get(i + 1);
+        return `<div class="src-row${list ? " ran" : ""}${i + 1 === callLine ? " call" : ""}"><span class="ln">${calls.has(i + 1) ? callIcon(calls.get(i + 1)) : ""}${i + 1}</span><span class="seq-cell">${steps && Array.isArray(list) && list.length ? seqCellHTML(list, null) : ""}</span><span class="code">${h || " "}</span></div>`;
+      }).join("")}</div>`;
+      srcEl = body.firstElementChild;
+      srcEl._rows = [...srcEl.querySelectorAll(".src-row")];
+      srcEl._fresh = true;
+      cardDom.set(dk, srcEl);
+      if (cardDom.size > 8) cardDom.delete(cardDom.keys().next().value);
+    }
+    const rows = srcEl._rows;
+    // comments wrap at the same width as in the code view, so they take the same number of rows
+    body.style.setProperty("--cmt-w", (live?.cw || $("#side-body").clientWidth) + "px");
+    if (live?.seqw) body.querySelector(".src").style.setProperty("--seq-w", live.seqw);
+    // the same comment rows as the code view, so every line sits where it did there
+    if (want && srcEl._fresh) insertCommentRows(want, (n) => rows[n - 1]);
+    srcEl._fresh = false;
+    placeStack();
+    const row = body.querySelector(".src-row.call"), anchor = at && at.ly != null && rows[at.line - 1];
+    if (anchor) body.scrollTop += anchor.getBoundingClientRect().top - at.ly;  // that line stays exactly where it was
+    else if (at) body.scrollTop = at.top + (body.getBoundingClientRect().top - at.y);
+    else if (row) body.scrollTop = row.offsetTop - body.offsetTop - body.clientHeight / 2;
+  }
+  // After a step back out: put the caller's code where its card had it, keeping the current line in view.
+  function applyKeepY(line) {
+    const k = side.keepY;
+    side.keepY = null;
+    const body = $("#side-body");
+    if (!k || k.file !== side.file) return false;
+    const anchor = document.getElementById("src-" + k.line);
+    if (!anchor) return false;
+    body.scrollTop += anchor.getBoundingClientRect().top - k.y;
+    const cur = document.getElementById("src-" + line), r = cur?.getBoundingClientRect(), b = body.getBoundingClientRect();
+    if (r && (r.top < b.top || r.bottom > b.bottom)) cur.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+  new ResizeObserver(() => { if ($("#side").classList.contains("stacked")) paintStack(); }).observe($("#side"));
+
   // Make the step column exactly as wide as the widest step cell in this file.
-  function fitSeqColumn() {
+  function fitSeqColumn(cells) {
     const src = $("#side-body .src.has-seq");
     if (!src) return;
+    if (cells) {
+      let w = parseFloat(src.style.getPropertyValue("--seq-w")) || 0;
+      for (const c of cells) {
+        const k = c.children;
+        if (k.length) w = Math.max(w, Math.ceil(k[k.length - 1].getBoundingClientRect().right - k[0].getBoundingClientRect().left + 6 + 8));
+      }
+      if (w !== parseFloat(src.style.getPropertyValue("--seq-w"))) src.style.setProperty("--seq-w", w + "px");
+      return;
+    }
     src.style.setProperty("--seq-w", "0px");
     let w = 0;
     src.querySelectorAll(".seq-cell:not(:empty)").forEach((c) => { w = Math.max(w, c.scrollWidth); });
@@ -315,9 +849,10 @@
     const st = idx.steps[n];
     if (!st) return;
     if (st.node.file === side.file && !side.part) {
-      side.seq = n; side.node = st.node; side.line = st.line;
+      side.seq = n; side.node = st.node; side.line = st.line; side.ret = null;
       markSide();
-      document.getElementById("src-" + st.line)?.scrollIntoView({ block: center ? "center" : "nearest", behavior: center && !reduceMotion.matches ? "smooth" : "auto" });
+      const instant = side.stackMoved; side.stackMoved = false;
+      if (!applyKeepY(st.line)) document.getElementById("src-" + st.line)?.scrollIntoView({ block: center ? "center" : "nearest", behavior: center && !instant && !reduceMotion.matches ? "smooth" : "auto" });
     } else openSide(side.reqId, st.node.file, st.line, { nav: true, seq: n, node: st.node });
   }
 
@@ -707,10 +1242,64 @@
   setValsOpen(side.valsOpen);
 
   // Header Prev/Next: step from the current step, or, before any step is picked, from the line shown.
+  // Coming back from a function: execution returns to the line that made the call, and the recorder has no
+  // step for that (the next one it has is the caller's next line). These stops fill that in: one on each
+  // calling line it comes back through, between step n and step n+1. A stop shows the step that made the call.
+  function returnStops(n, m = n + 1, idx = sideIdx()) {
+    const a = idx?.steps[n], b = idx?.steps[m];
+    if (!a || !b || a.node === b.node) return [];
+    const up = new Set();
+    for (let x = b.node; x; x = idx.parents.get(x.id)) up.add(x.id);
+    const out = [];
+    for (let f = a.node; f && !up.has(f.id); f = idx.parents.get(f.id)) {
+      const p = idx.parents.get(f.id);
+      if (!p || f.call_line == null) break;
+      let seq = null;
+      for (const [, q] of p.seq || []) if (q < m && (f.call_seq == null || q <= f.call_seq)) seq = q;
+      if (seq == null) break;
+      out.push({ node: p, line: f.call_line, seq, from: f });
+    }
+    const last = out[out.length - 1];
+    if (last && last.node === b.node && last.line === b.line) out.pop();  // the next step is already on that line
+    return out;
+  }
+  function goStop(n, k) {
+    const s = returnStops(n)[k];
+    if (!s) { goStep(n + 1); return; }
+    goRetStop(s, { after: n, k, from: s.from });
+  }
+  // Show return stop s; ret says where Next / Prev go from it (k = -1: before the stops after step `after`).
+  function goRetStop(s, ret) {
+    if (s.node.file === side.file && !side.part) {
+      side.seq = s.seq; side.node = s.node; side.line = s.line;
+      side.ret = ret;
+      markSide();
+      const instant = side.stackMoved; side.stackMoved = false;
+      if (!applyKeepY(s.line)) document.getElementById("src-" + s.line)?.scrollIntoView({ block: "center", behavior: instant || reduceMotion.matches ? "auto" : "smooth" });
+    } else openSide(side.reqId, s.node.file, s.line, { nav: true, seq: s.seq, node: s.node, ret });
+  }
+  // Where Next goes from here: a return stop, or the next recorded step.
+  function nextPos() {
+    const idx = sideIdx();
+    if (!idx || !side.seq) return null;
+    if (side.ret) { const st = returnStops(side.ret.after); return st[side.ret.k + 1] || idx.steps[side.ret.after + 1] || null; }
+    return returnStops(side.seq)[0] || idx.steps[side.seq + 1] || null;
+  }
   function stepBy(delta) {
     const idx = sideIdx();
     if (!idx || !idx.total) return;
-    if (side.seq) { goStep(side.seq + delta); return; }
+    if (side.ret) {
+      const { after: n, k } = side.ret;
+      if (delta > 0) { if (k + 1 < returnStops(n).length) goStop(n, k + 1); else goStep(n + 1); }
+      else if (k > 0) goStop(n, k - 1);
+      else goStep(n);
+      return;
+    }
+    if (side.seq) {
+      if (delta > 0 && returnStops(side.seq).length) { goStop(side.seq, 0); return; }
+      if (delta < 0) { const st = returnStops(side.seq - 1); if (st.length) { goStop(side.seq - 1, st.length - 1); return; } }
+      goStep(side.seq + delta); return;
+    }
     const fileSeqs = idx.fileSeq.get(side.file);
     const here = fileSeqs && fileSeqs.get(side.line);
     if (here) { goStep(here[0] + delta); return; }
@@ -922,6 +1511,14 @@
       localStorage.setItem("tracer.listCollapsed", on ? "1" : "");
     };
     if (localStorage.getItem("tracer.listCollapsed")) setCollapsed(true);
+    // The top bar collapses the same way; a slim tab at the top brings it back.
+    const setTopCollapsed = (on) => {
+      document.body.classList.toggle("top-collapsed", on);
+      localStorage.setItem("tracer.topCollapsed", on ? "1" : "");
+    };
+    if (localStorage.getItem("tracer.topCollapsed")) setTopCollapsed(true);
+    $("#top-collapse").onclick = () => setTopCollapsed(true);
+    $("#top-expand").onclick = () => setTopCollapsed(false);
     $("#list-collapse").onclick = () => setCollapsed(true);
     $("#list-expand").onclick = () => setCollapsed(false);
     let drag = false;
@@ -1150,7 +1747,7 @@
           <span class="status-code ${statusClass(resp.status)}">${resp.status ?? "ERR"}</span>
           <div class="detail-actions">
             <span class="runall-status" id="runall-status">${runAllStatusHTML(d)}</span>
-            <button type="button" id="runall-btn" class="runall-btn" title="Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns and the walkthrough. Ones already written are skipped.">${ICON_CLAUDE} Run all AI<span class="ra-done" aria-hidden="true">✓</span></button>
+            <button type="button" id="runall-btn" class="runall-btn" title="Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns, the walkthrough and code comments. Ones already written are skipped.">${ICON_CLAUDE} Run all AI<span class="ra-done" aria-hidden="true">✓</span></button>
             <a href="/api/requests/${d.id}/export.md" download><button title="Markdown document of this endpoint, with EXPLAIN details">Export .md</button></a>
             <a href="/api/requests/${d.id}/export.json" download><button>Export .json</button></a>
           </div>
@@ -1343,7 +1940,7 @@
   }
 
   // ---------------------------------------------------------------- run all AI (only what's missing)
-  const RUNALL = [["api", "API summary"], ["tables", "Tables"], ["functions", "Functions"], ["walk", "Walkthrough"]];
+  const RUNALL = [["api", "API summary"], ["tables", "Tables"], ["functions", "Functions"], ["walk", "Walkthrough"], ["comments", "Code comments"]];
   const RUNALL_MARK = { done: "✓", running: "", skip: "–", error: "!", na: "–" };
   function runAllStatusHTML(d) {
     const r = state.runAll[d.id];
@@ -1364,11 +1961,12 @@
 
   // What each AI step needs for this request: true = missing, false = written (or being written), null = n/a.
   async function aiNeeds(d) {
-    const [apiSt, tblSt, fnSt, walkSt] = await Promise.all([
+    const [apiSt, tblSt, fnSt, walkSt, cmSt] = await Promise.all([
       api("/api/endpoint-summary?" + apiQuery(d)).catch(() => null),
       api(`/api/requests/${d.id}/table-summaries`).catch(() => null),
       d.calls ? api(`/api/requests/${d.id}/ai`).catch(() => null) : null,
       d.calls ? api(`/api/requests/${d.id}/walkthrough`).catch(() => null) : null,
+      d.calls ? api(`/api/requests/${d.id}/comments`).catch(() => null) : null,
     ]);
     if (apiSt) state.apiSum[apiKeyOf(d)] = apiSt;
     if (tblSt) state.tableSum[d.id] = tblSt;
@@ -1379,6 +1977,7 @@
       tables: !tblSt || !Object.keys(tblSt.summaries || {}).length ? null : Object.values(tblSt.summaries || {}).some((v) => !v),
       functions: !fnSt || !fnSt.has_project_root ? null : fnSt.pending_functions > 0,
       walk: !walkSt || !walkSt.lines_recorded ? null : walkSt.generating ? false : !walkSt.walkthrough,
+      comments: !cmSt || !cmSt.total_all ? null : cmSt.generating ? false : cmSt.missing_all > 0,
     };
     state.aiMissing[d.id] = Object.values(need).some((v) => v === true);
     return need;
@@ -1399,8 +1998,8 @@
       // Everything already written: a check on the button says so.
       const done = !running && state.aiMissing[d.id] === false;
       btn.classList.toggle("all-done", done);
-      btn.title = done ? "All AI summaries for this request are written (API summary, table summaries, function breakdowns, walkthrough). Click to check again; nothing is rewritten."
-        : "Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns and the walkthrough. Ones already written are skipped.";
+      btn.title = done ? "All AI summaries for this request are written (API summary, table summaries, function breakdowns, walkthrough, code comments). Click to check again; nothing is rewritten."
+        : "Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns, the walkthrough and code comments. Ones already written are skipped.";
     }
     if (!wavesRAF) { wavesT = performance.now(); wavesRAF = requestAnimationFrame(tickWaves); }
   }
@@ -1425,7 +2024,7 @@
   }
 
   async function runAllAI(d) {
-    const r = state.runAll[d.id] = { api: "running", tables: "running", functions: "running", walk: "running", errors: {} };
+    const r = state.runAll[d.id] = { api: "running", tables: "running", functions: "running", walk: "running", comments: "running", errors: {} };
     paintRunAll(d);
     // What's already written: fetch each status (cheap), then write only the missing ones, all at once.
     const need = await aiNeeds(d);
@@ -1447,6 +2046,13 @@
       () => runAI(d.id), () => state.ai[d.id]?.error);
     job("walk", need.walk,
       () => runWalk(d), () => state.walk[d.id]?.error);
+    let cmRes = null;
+    job("comments", need.comments,
+      async () => {
+        cmRes = await api(`/api/requests/${d.id}/comments`, { method: "POST", headers: { "X-Tracer": "1" } });
+        for (const k of Object.keys(cmts)) if (k.startsWith(d.id + "|")) delete cmts[k];  // reload what the code panel shows
+        if (side.reqId === d.id && side.file) loadComments(d.id, side.file);
+      }, () => cmRes?.error);
     paintRunAll(d);
     await Promise.all(jobs);
     await aiNeeds(d);
@@ -2208,6 +2814,7 @@
       if (e.target.closest("#walk-run")) { runWalk(d); return; }
       const pl = e.target.closest("[data-play]"); if (pl) { e.preventDefault(); playWalkFrom(d, pl.dataset.play); return; }
       if (e.target.closest("#walk-play")) { toggleWalkPlay(d); return; }
+      if (e.target.closest("#walk-play-view")) { const k = walkViewKey(d); if (k) playWalkFrom(d, k); else toast("The walkthrough has no lines in the endpoint's own code."); return; }
       if (e.target.closest("#walk-stop")) { stopWalk(true); return; }
       const a = e.target.closest("[data-ask]"); if (a) { e.preventDefault(); openAsk(d, a.dataset.ask); return; }
       const f = e.target.closest("[data-fold]");
@@ -2264,12 +2871,45 @@
   function walkBarHTML(d) {
     const on = walkPlay && walkPlay.reqId === d.id;
     return `<div class="walk-bar" id="walk-bar">
-      <button type="button" id="walk-play" class="walk-btn" title="${on && walkPlay.playing ? "Pause" : "Play the walkthrough line by line"}">${on && walkPlay.playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play")}</button>
+      <button type="button" id="walk-play" class="walk-btn" title="${on && walkPlay.playing ? "Pause" : on ? "Resume" : "Play the walkthrough from the start, line by line"}">${on && walkPlay.playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play from start")}</button>
+      ${walkViewButton(d)}
       <button type="button" id="walk-stop" class="walk-btn icon" title="Stop" aria-label="Stop"${on ? "" : " disabled"}>${ICONS.stop}</button>
       <label class="walk-speed" title="Reading speed">Speed <input type="range" id="walk-speed" min="0.5" max="3" step="0.25" value="${walkSpeed}"> <span id="walk-speed-out">${walkSpeed}×</span></label>
       <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Shift+&lt; / Shift+&gt; slower / faster · ↑ / ↓ pause and move one line"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move</span>
       <span class="walk-pos" id="walk-pos">${on ? walkPosText() : ""}</span>
     </div>`;
+  }
+  // The endpoint's own code: the view's handler (get, post, list, …) for a class view, or the view function,
+  // so play can skip what runs before it (middleware, authentication, permission checks).
+  function viewNode(d) {
+    const r = d.resolver || {}, all = walkNodes(d.calls).map(([, n]) => n);  // in the order they were called
+    const [vf, , vfn] = r.view_loc || [];
+    const exact = vfn && all.find((n) => n.fn === vfn && (!vf || n.file === vf));
+    if (exact) return exact;
+    const parts = String(r.view || "").split("."), name = parts.pop();
+    if (!name) return null;
+    const file = parts.join("/") + ".py";
+    let mine = all.filter((n) => n.fn === name || String(n.fn).startsWith(name + "."));
+    const here = mine.filter((n) => n.file === file || String(n.file).endsWith("/" + file));
+    if (here.length) mine = here;
+    const m = String(d.request?.method || "").toLowerCase();
+    const handlers = [r.actions?.[m], m, "list", "retrieve", "create", "update", "partial_update", "destroy"];
+    return mine.find((n) => n.fn === name) || mine.find((n) => handlers.includes(String(n.fn).slice(name.length + 1)))
+      || mine.find((n) => !String(n.fn).includes("<locals>")) || mine[0] || null;
+  }
+  // The first walkthrough line in the endpoint's code (or in what it called, if its own lines aren't listed).
+  function walkViewKey(d) {
+    const v = viewNode(d), secs = state.walk[d.id]?.walkthrough?.sections || [];
+    if (!v) return null;
+    const ids = new Set(walkNodes({ children: [v] }).map(([id]) => id));
+    const items = walkItems();
+    const el = items.find((x) => secs[+x.dataset.walk.split(":")[0]]?.node === v.id) || items.find((x) => ids.has(secs[+x.dataset.walk.split(":")[0]]?.node));
+    return el ? el.dataset.walk : null;
+  }
+  function walkViewButton(d) {
+    const v = viewNode(d);
+    const title = v ? `Play from where the endpoint got the request: ${v.fn} (skips middleware, authentication and permission checks)` : "Couldn't find the endpoint's own code in this trace";
+    return `<button type="button" id="walk-play-view" class="walk-btn" title="${esc(title)}"${v ? "" : " disabled"}>${ICONS.play} Play from endpoint</button>`;
   }
   // The walkthrough's lines in play order: top to bottom, as listed.
   const walkItems = () => [...document.querySelectorAll("#tab-body .walk-item[data-walk]")];
@@ -2284,8 +2924,8 @@
     if (!bar || !d) return;
     const on = walkPlay && walkPlay.reqId === d.id, playing = on && walkPlay.playing;
     const b = $("#walk-play");
-    b.innerHTML = playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play");
-    b.title = playing ? "Pause" : "Play the walkthrough line by line";
+    b.innerHTML = playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play from start");
+    b.title = playing ? "Pause" : on ? "Resume" : "Play the walkthrough from the start, line by line";
     b.classList.toggle("on", playing);
     $("#walk-stop").disabled = !on;
     const so = $("#walk-speed-out");
@@ -2322,7 +2962,7 @@
   }
   function playWalkFrom(d, key, paused) {
     stopWalkTicker();
-    walkPlay = { reqId: d.id, key, sub: 0, playing: !paused, left: 0 };
+    walkPlay = { reqId: d.id, key, sub: 0, playing: !paused, left: 0, rid: null };
     if (!paused && walkOpenCode) walkForceOpen = true;
     goWalkKey(key);
     if (!paused) startWalkTicker();
@@ -2343,6 +2983,7 @@
   // Move to a line: highlight it, sync the code panel, and start its countdown.
   // sub: which of its code lines to start on.
   function goWalkKey(key, sub = 0) {
+    walkPlay.rid = null;
     walkPlay.key = key;
     walkPlay.sub = sub;
     markWalkItem(true);
@@ -2352,6 +2993,7 @@
   }
   // Move to another code line of the same walkthrough line.
   function goWalkSub(sub) {
+    walkPlay.rid = null;
     walkPlay.sub = sub;
     syncWalkToCode();
     walkPlay.left = walkSubDwell(walkSubs()?.length || 1);
@@ -2387,10 +3029,38 @@
       if (st && st.seq != null && st.ks.length > 1) st.ks.forEach((k, sub) => out.push({ key, sub, seq: (last = st.node.seq[k][1]), i }));
       else out.push({ key, sub: 0, seq: st && st.seq != null ? (last = st.seq) : last, i });  // no step: stays where it's listed
     });
-    return out.sort((a, b) => a.seq - b.seq || a.i - b.i);
+    out.sort((a, b) => a.seq - b.seq || a.i - b.i);
+    // Coming back from a function, play stops on the line that called it before going on (like Next in the
+    // code panel). Such a stop belongs to the walkthrough line of that calling line, if it has one.
+    const idx = traceIndex(d), res = [];
+    out.forEach((a, i) => {
+      res.push(a);
+      const b = out[i + 1];
+      if (!b || !a.seq || !(b.seq > a.seq)) return;
+      returnStops(a.seq, b.seq, idx).forEach((s, k) => {
+        const own = out.find((x) => x.seq === s.seq);
+        res.push({ key: own ? own.key : a.key, sub: own ? own.sub : a.sub, seq: s.seq, ret: { s, m: b.seq }, rid: `${a.seq}>${b.seq}:${k}` });
+      });
+    });
+    return res;
   }
-  const walkStopAt = (stops) => { const sub = walkSubs() ? walkPlay.sub : 0; return stops.findIndex((x) => x.key === walkPlay.key && x.sub === sub); };
-  function goWalkStop(x) { if (x.key === walkPlay.key) goWalkSub(x.sub); else goWalkKey(x.key, x.sub); }
+  const walkStopAt = (stops) => { const sub = walkSubs() ? walkPlay.sub : 0; return stops.findIndex((x) => x.key === walkPlay.key && x.sub === sub && (x.rid || null) === (walkPlay.rid || null)); };
+  function goWalkStop(x) {
+    if (x.ret) {
+      walkPlay.key = x.key; walkPlay.sub = x.sub; walkPlay.rid = x.rid;
+      markWalkItem(false);
+      if (codeOpen() && side.reqId === walkPlay.reqId && sideIdx()) {
+        const n = x.ret.m - 1, list = returnStops(n);
+        const k = list.findIndex((s) => s.node === x.ret.s.node && s.line === x.ret.s.line);
+        goRetStop(x.ret.s, { after: n, k: k < 0 ? -1 : k, from: x.ret.s.from });
+      }
+      walkPlay.left = 1000;
+      paintWalkCount();
+      return;
+    }
+    walkPlay.rid = null;
+    if (x.key === walkPlay.key) goWalkSub(x.sub); else goWalkKey(x.key, x.sub);
+  }
   function nextWalk() {
     const stops = walkStops(), i = walkStopAt(stops);
     if (i < 0 || i + 1 >= stops.length) { walkPlay.playing = false; walkPlay.left = 0; stopWalkTicker(); paintWalkBar(); paintWalkCount(); toast("End of the walkthrough."); return; }
@@ -2414,10 +3084,11 @@
     const el = walkCurEl();
     if (!el) return;
     let c = el.querySelector(".walk-count");
-    if (!c) { c = document.createElement("span"); c.className = "walk-count"; el.appendChild(c); }
+    if (!c) { c = document.createElement("span"); c.className = "walk-count"; (el.querySelector(".walk-text") || el).appendChild(c); }
     const secs = Math.max(0, Math.ceil(walkPlay.left / walkRate() / 1000));
     const subs = walkSubs(), part = subs ? `${Math.min(walkPlay.sub, subs.length - 1) + 1}/${subs.length} · ` : "";
-    c.textContent = walkPlay.playing ? `${part}${secs}s` : walkPlay.left > 0 ? `${part}${secs}s · paused` : part.replace(/ · $/, "");
+    const back = walkPlay.rid ? "back · " : "";
+    c.textContent = walkPlay.playing ? `${back}${part}${secs}s` : walkPlay.left > 0 ? `${back}${part}${secs}s · paused` : (back + part).replace(/ · $/, "");
     c.classList.toggle("paused", !walkPlay.playing);
     c.classList.toggle("boost", walkPlay.playing && walkBoost);
     c.title = (subs ? `Code line ${Math.min(walkPlay.sub, subs.length - 1) + 1} of ${subs.length} for this walkthrough line. ` : "") + (walkPlay.playing ? `Moves on in ${secs}s` : "Paused");
@@ -2681,6 +3352,9 @@
     $("#side-file").title = "";
     $("#side-step").innerHTML = "";
     $("#side-vsc").disabled = true;
+    paintCommentsBtn();
+    syncSqlPanel();
+    paintStack();
     $("#side-prev").disabled = $("#side-next").disabled = !(sideIdx()?.total);
     $("#side-note").textContent = "";
     body.dataset.key = "part:" + reqId + "|" + key;
