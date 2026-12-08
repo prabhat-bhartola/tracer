@@ -491,6 +491,12 @@ def make_handler(app):
                 return self._send(200, app.store.list_requests(
                     app=qs.get("app"), q=qs.get("q"), method=qs.get("method"), route=qs.get("route"),
                     limit=min(int(qs.get("limit", 300)), 2000), before=qs.get("before")))
+            m = re.fullmatch(r"/api/requests/([0-9a-f]{32})", path)
+            if method == "DELETE" and m:
+                if not app.store.delete_request(m.group(1)):
+                    raise NotFound("request not found")
+                app.hub.publish("deleted", {"id": m.group(1)})
+                return self._send(200, {"ok": True})
             if method == "DELETE" and path == "/api/requests":
                 app.store.clear(qs.get("app"))
                 app.hub.publish("cleared", {})

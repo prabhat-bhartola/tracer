@@ -31,7 +31,6 @@
     </div>
     <div class="status">
       <span id="live" class="live off" title="Collector connection"><i></i><span>connecting</span></span>
-      <button id="clear-btn" class="ghost" title="Delete all captured traces">Clear traces</button>
     </div>
   </header>
 
@@ -40,6 +39,7 @@
       <div class="list-head">
         <span id="list-count">0 requests</span>
         <span id="route-filter" class="chip hidden"></span>
+        <button type="button" id="clear-btn" class="ghost list-clear" title="Delete all captured traces">Clear traces</button>
         <button type="button" id="list-collapse" class="icon-btn list-toggle" title="Close the request list; reopen with » on the left edge" aria-label="Close the request list">✕</button>
       </div>
       <ul id="request-list" class="request-list"></ul>
@@ -108,6 +108,7 @@
         <button type="button" id="side-prev" class="icon-btn" title="Previous step: the line that ran before the current one" aria-label="Previous step" disabled></button>
         <button type="button" id="side-next" class="icon-btn" title="Next step: the line that ran after the current one" aria-label="Next step" disabled></button>
         <button type="button" id="side-out" class="icon-btn" title="Step out: back to the line that called this function" aria-label="Step out" disabled></button>
+        <button type="button" id="side-autoplay" class="icon-btn side-autoplay" aria-pressed="false" aria-label="Always open the code viewer when the walkthrough plays"></button>
         <button type="button" id="side-vals-toggle" class="icon-btn" title="Values: show or hide the values column (click an underlined name in the code to see its values)" aria-label="Values" aria-pressed="false"></button>
         <button type="button" id="side-vsc" class="icon-btn" title="Open this file in VS Code" aria-label="Open in VS Code"></button>
         <button type="button" id="side-max" class="icon-btn" title="Full width" aria-label="Full width"></button>

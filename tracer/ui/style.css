@@ -662,9 +662,15 @@ body.side-open .flow-overlay { right: calc(var(--side-w) + 2 * var(--g)); }
 /* ---------------------------------------------------------------- backdrop: black, with a pink-purple glow that shines through the gaps */
 html { background: #000; }
 body {
-  /* top-left only: blue, into purple, with a touch of pink at the edge of the glow */
+  /* top-left: "Emerald", green into teal, fading out in sky blue; the three on the right are at 75% intensity */
   background:
-    radial-gradient(28% 32% at 0% 0%, rgba(59, 130, 246, .55) 0%, rgba(139, 92, 246, .38) 40%, rgba(217, 70, 239, .14) 68%, transparent 100%),
+    radial-gradient(50% 57% at 0% 0%, rgba(16, 185, 129, .72) 0%, rgba(20, 184, 166, .42) 45%, rgba(56, 189, 248, .16) 75%, transparent 100%),
+    /* right, a little above the middle: "Ember", red into orange, fading out in gold */
+    radial-gradient(50% 57% at 100% 35%, rgba(239, 68, 68, .36) 0%, rgba(249, 115, 22, .21) 40%, rgba(234, 179, 8, .075) 72%, transparent 100%),
+    /* right middle: "Violet", violet into magenta, fading out in pink */
+    radial-gradient(27% 31% at 100% 50%, rgba(168, 85, 247, .45) 0%, rgba(217, 70, 239, .255) 40%, rgba(236, 72, 153, .09) 70%, transparent 100%),
+    /* right, near the bottom: "Sunset", orange into pink, fading out in purple */
+    radial-gradient(50% 57% at 100% 85%, rgba(251, 146, 60, .375) 0%, rgba(236, 72, 153, .255) 42%, rgba(147, 51, 234, .105) 72%, transparent 100%),
     #000;
   background-attachment: fixed;
 }
@@ -764,3 +770,81 @@ body.list-collapsed .detail-head { padding-left: 20px; }
 @keyframes peek-flash { 0%, 35% { background: color-mix(in srgb, var(--accent) 28%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent); } 100% { background: transparent; box-shadow: 0 0 0 1px transparent; } }
 /* Ctrl/⌘ held: any name in the code viewer can be clicked to go to its definition */
 body.ctrl-down .side-body .src-line .code { cursor: pointer; }
+/* request list and top bar: frosted glass, so the top-left glow shows through them, blurred */
+.list-pane, .topbar {
+  background: color-mix(in srgb, var(--panel) 68%, transparent);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  backdrop-filter: blur(28px) saturate(140%);
+}
+/* the blur puts the top bar in its own layer; keep it (and its dropdown menus) above the panels */
+.topbar { position: relative; z-index: 50; }
+/* Run all AI: waves along the bottom while some AI summary is still missing. Their height (--wv-h) and
+   movement (--wv-x1/--wv-x2) come from app.js: low while waiting, higher and faster while running, then they sink away. */
+.runall-btn.waves { position: relative; overflow: hidden; isolation: isolate; }
+.runall-btn.waves::before, .runall-btn.waves::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -3px; z-index: -1; pointer-events: none;
+  background-repeat: repeat-x; background-size: 48px 100%;
+  filter: drop-shadow(0 0 4px rgba(96, 165, 250, .9)) drop-shadow(0 0 7px rgba(167, 139, 250, .6));
+}
+.runall-btn.waves::before {
+  height: calc(var(--wv-h, .3) * 100% + 3px); opacity: .55; background-position-x: var(--wv-x1, 0);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='20' preserveAspectRatio='none'%3E%3Cpath d='M0 7 Q12 0 24 7 T48 7 V20 H0Z' fill='%2360a5fa'/%3E%3C/svg%3E");
+}
+.runall-btn.waves::after {
+  height: calc(var(--wv-h, .3) * 78% + 3px); opacity: .5; background-position-x: var(--wv-x2, 0);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='20' preserveAspectRatio='none'%3E%3Cpath d='M0 9 Q12 2 24 9 T48 9 V20 H0Z' fill='%23a78bfa'/%3E%3C/svg%3E");
+}
+.runall-btn.running { cursor: progress; }
+.runall-btn.waves:disabled { opacity: 1; }
+
+/* Clear traces lives in the request list header now */
+.list-clear { margin-left: auto; padding: 1px 8px; font-size: 11.5px; line-height: 18px; }
+.list-clear + .list-toggle { margin-left: 0; }
+
+/* delete one trace: a trash icon on each request, shown on hover */
+.request-list li { position: relative; }
+.li-del { position: absolute; right: 8px; bottom: 6px; display: inline-flex; padding: 3px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); opacity: 0; cursor: pointer; }
+.li-del svg { width: 14px; height: 14px; }
+.request-list li:hover .li-del, .li-del:focus-visible { opacity: 1; }
+.li-del:hover { color: #f87171; background: rgba(248, 113, 113, .12); }
+
+/* walkthrough player: play bar (stays in view), the line being read, and a play button on each line */
+.walk-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); font-size: 12.5px; }
+.walk-btn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; }
+.walk-btn.icon { padding: 3px 6px; }
+.walk-btn svg { width: 13px; height: 13px; }
+.walk-btn.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.walk-speed { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.walk-speed input { width: 110px; accent-color: var(--accent); }
+.walk-speed span { min-width: 3.2ch; color: var(--text); font-variant-numeric: tabular-nums; }
+.walk-pos { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.walk-item { scroll-margin: 60px; transition: background-color .25s, box-shadow .25s; }
+.walk-item.playing { background: color-mix(in srgb, var(--accent) 16%, transparent); box-shadow: inset 3px 0 0 var(--accent), 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
+.walk-play-here { display: inline-flex; vertical-align: middle; padding: 1px 3px; margin-right: 2px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; transition: opacity .1s; }
+.walk-play-here svg { width: 12px; height: 12px; }
+.walk-item:hover .walk-play-here, .walk-play-here:focus-visible, .walk-item.playing .walk-play-here { opacity: 1; }
+.walk-play-here:hover { color: var(--accent); background: var(--accent-soft); }
+/* walkthrough player: seconds left on the playing line, and the keyboard hint */
+.walk-item { position: relative; }
+.walk-count { position: absolute; right: 6px; top: 3px; padding: 0 6px; border-radius: 999px; font: 11px/17px var(--mono); color: var(--accent); background: var(--accent-soft); font-variant-numeric: tabular-nums; pointer-events: none; }
+.walk-count:empty { display: none; }
+.walk-count.paused { color: var(--muted); background: var(--panel-2); }
+.walk-count.boost { color: #f0abfc; background: rgba(217, 70, 239, .16); }
+.walk-item.playing .walk-text { padding-right: 76px; }
+.walk-keys { color: var(--muted); font-size: 11.5px; }
+.walk-keys kbd { font: 10.5px var(--mono); padding: 0 4px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; background: var(--panel-2); color: var(--text); }
+@media (max-width: 1100px) { .walk-keys { display: none; } }
+/* Run all AI: a check once every AI summary for the request is written */
+.runall-btn .ra-done { display: none; margin-left: 2px; font-size: 11px; font-weight: 700; color: var(--ok); }
+.runall-btn.all-done .ra-done { display: inline; }
+
+/* values column floats over the code, see-through, so the code keeps its full width */
+.side-main .side-vals { position: absolute; top: 0; right: 0; bottom: 0; z-index: 4; width: var(--vals-w, 340px); max-width: calc(100% - 240px);
+  background: color-mix(in srgb, var(--panel-2) 62%, transparent); backdrop-filter: blur(1.5px); -webkit-backdrop-filter: blur(1.5px);
+  box-shadow: -8px 0 18px -12px rgb(0 0 0 / .35); }
+.side-main .vals-head { background: color-mix(in srgb, var(--panel-2) 78%, transparent); }
+.side-main .vals-grip { position: absolute; top: 0; bottom: 0; right: min(var(--vals-w, 340px), calc(100% - 240px)); margin: 0 -3px 0 0; z-index: 5; }
+
+/* "Auto-open" toggle in the code panel header: open the code viewer whenever the walkthrough plays */
+.side-head .icon-btn.side-autoplay { width: auto; padding: 0 7px; gap: 4px; font-size: 11.5px; }
+.side-autoplay span { white-space: nowrap; }

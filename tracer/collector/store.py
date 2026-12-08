@@ -217,6 +217,15 @@ class Store:
         with self.lock:
             return [r[0] for r in self.db.execute("SELECT DISTINCT app FROM requests ORDER BY app")]
 
+    def delete_request(self, req_id):
+        """Delete one captured request and everything kept with it (values, questions, chats, plans)."""
+        with self.lock:
+            for table in ("explains", "var_values", "asks", "chats", "chat_parts"):
+                self.db.execute("DELETE FROM %s WHERE req_id = ?" % table, (req_id,))
+            n = self.db.execute("DELETE FROM requests WHERE id = ?", (req_id,)).rowcount
+            self.db.commit()
+            return n > 0
+
     def clear(self, app=None):
         with self.lock:
             if app:

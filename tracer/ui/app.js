@@ -27,6 +27,7 @@
     chats: {},
     walkFold: {},
     runAll: {},
+    aiMissing: {},
   };
 
   // ------------------------------------------------------------------ utils
@@ -77,6 +78,11 @@
     square: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/>'),
     restore: svg('<rect x="2.5" y="5" width="8.5" height="8.5" rx="1.2"/><path d="M5 5V3.7c0-.7.5-1.2 1.2-1.2h6.1c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H11"/>'),
     close: svg('<path d="M4 4l8 8M12 4l-8 8"/>'),
+    play: svg('<path d="M5 3.5v9l7-4.5z" fill="currentColor"/>'),
+    pause: svg('<path d="M5.5 3.5v9M10.5 3.5v9" stroke-width="2"/>'),
+    stop: svg('<rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/>'),
+    trash: svg('<path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.7 8.5h6.6l.7-8.5M6.8 7v4M9.2 7v4"/>'),
+    autoplay: svg('<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6.5 5.6v4.8L10.4 8z" fill="currentColor"/>'),
     eye: svg('<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
   };
   const isProjectFile = (f) => !!f && !f.startsWith("/") && !f.startsWith("<");
@@ -301,7 +307,7 @@
   }
 
   // Go to step n of the request, opening another file if execution was there.
-  function goStep(n) {
+  function goStep(n, center) {
     const idx = sideIdx();
     if (!idx || !idx.total) return;
     if (n < 1) { toast("This is the first recorded step of the request."); return; }
@@ -311,7 +317,7 @@
     if (st.node.file === side.file && !side.part) {
       side.seq = n; side.node = st.node; side.line = st.line;
       markSide();
-      document.getElementById("src-" + st.line)?.scrollIntoView({ block: "nearest" });
+      document.getElementById("src-" + st.line)?.scrollIntoView({ block: center ? "center" : "nearest", behavior: center && !reduceMotion.matches ? "smooth" : "auto" });
     } else openSide(side.reqId, st.node.file, st.line, { nav: true, seq: n, node: st.node });
   }
 
@@ -585,6 +591,7 @@
     let i = pool.findIndex((c) => c.node === side.node);
     if (i < 0) i = pool.length - 1;
     side.vals = { reqId: side.reqId, file: side.file, line, name, pool, i };
+    side.stepVals = null;
     markPicked();
     if (!side.valsOpen) setValsOpen(true); else renderVals();
   }
@@ -597,6 +604,7 @@
   }
 
   async function renderVals() {
+    if (side.stepVals && side.stepVals.reqId === side.reqId && sideIdx()?.steps[side.stepVals.seq]) return renderStepVals();
     const box = $("#side-vals"), v = side.vals;
     if (!v || v.reqId !== side.reqId) {
       box.innerHTML = '<div class="vals-empty">Click an <span style="text-decoration:underline dotted">underlined</span> name in the code to see every value it had in this request.<br><br>Names are underlined when the backend runs with <code>--lines</code>.</div>';
@@ -622,6 +630,40 @@
     const list = [...hist].reverse();  // latest first
     $("#vals-list").innerHTML = (short ? `<div class="vals-empty" style="padding:8px 10px">${node.values_truncated ? "This request hit the size limit for full values, so" : "This trace was recorded before full values were captured, so"} only short descriptions are shown. Call the endpoint again to get full values.</div>` : "") +
       list.map((h, k) => `<details class="val-set"${k === 0 ? " open" : ""}><summary>${k === 0 ? "<b>Latest</b> · " : ""}${h.line === node.line ? `passed in (line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>)` : `set on line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>`}${list.length > 1 ? ` · ${list.length - k} of ${list.length}` : ""}</summary><div class="vt">${valHTML(h.value, null, 0)}</div></details>`).join("");
+  }
+
+  // While the walkthrough plays: what the current line changed (full values when recorded), and the other
+  // variables of that call as they were at this point.
+  async function renderStepVals() {
+    const box = $("#side-vals"), sv = side.stepVals, step = sideIdx().steps[sv.seq], node = step.node;
+    const k = (node.seq || []).findIndex(([, q]) => q === sv.seq);
+    const lines = node.lines || [];
+    // lines[j] holds what the j-th executed line of this call changed (same order as node.seq)
+    const ks = sv.ks && sv.ks.length ? sv.ks : [k];
+    const changes = new Map();  // name -> [short value, index of the line that set it]
+    for (const j of ks) if (lines[j] && node.seq[j] && lines[j][0] === node.seq[j][0]) for (const [n, v] of Object.entries(lines[j][1] || {})) changes.set(n, [v, j]);
+    const changed = [...changes].map(([n, [v]]) => [n, v]);
+    // latest short value of every other variable before this line ran
+    const before = new Map(Object.entries(node.args || {}));
+    for (let j = 0; j < Math.min(k, lines.length); j++) for (const [n, v] of Object.entries(lines[j][1] || {})) before.set(n, v);
+    const count = (name) => (name in (node.args || {}) ? 1 : 0) + lines.slice(0, Math.max(0, changes.get(name)[1])).filter((l) => l[1] && name in l[1]).length;
+    box.innerHTML = `<div class="vals-head"><div class="vals-name">Step ${sv.seq} · line ${step.line}</div>
+      <div class="vals-sub">in <code>${esc(node.fn)}</code> · follows the walkthrough</div></div>
+      <div class="vals-list" id="vals-list">${changed.length ? "" : '<div class="vals-empty" style="padding:10px">Nothing changed on this line.</div>'}</div>`;
+    const list = $("#vals-list");
+    const rows = await Promise.all(changed.map(async ([name, short]) => {
+      let full = null;
+      if (node.has_values && name !== "return" && name !== "raised") {
+        const key = `${side.reqId}|${node.id}|${name}`;
+        try { const hist = side.valCache[key] || (side.valCache[key] = (await api(`/api/requests/${side.reqId}/var?` + qs({ node: node.id, name }))).history); full = hist[count(name)]?.value || null; }
+        catch { full = null; }
+      }
+      const label = name === "return" ? "<b>Returns</b>" : name === "raised" ? "<b>Raised</b>" : `<b>${esc(name)}</b> <span class="muted">set on this line</span>`;
+      return `<details class="val-set" open><summary>${label}</summary><div class="vt">${valHTML(full || { t: "", v: String(short) }, null, 0)}</div></details>`;
+    }));
+    if (side.stepVals !== sv) return;
+    const others = [...before].filter(([n]) => !changed.some(([c]) => c === n) && n !== "return");
+    list.innerHTML += rows.join("") + (others.length ? `<details class="val-set"><summary>Other variables at this point (${others.length})</summary><div class="vt">${others.map(([n, v]) => `<div class="row"><span class="k">${esc(n)}</span>: <span class="sv">${esc(String(v))}</span></div>`).join("")}</div></details>` : "");
   }
 
   // A captured value as an expandable tree. Scalars: {t, v}; lists: {t, n, c, more}; dicts/objects: {t, n, e, more, pk}.
@@ -1078,6 +1120,7 @@
         <span class="qc ${qcClass(r.query_count)}">${r.query_count} SQL · ${fmtMs(r.sql_ms)}</span>
         <span data-ts="${r.ts}">${ago(r.ts)}</span>
       </span>
+      <button type="button" class="li-del" data-del="${r.id}" title="Delete this trace" aria-label="Delete this trace">${ICONS.trash}</button>
     </li>`;
   }
 
@@ -1107,7 +1150,7 @@
           <span class="status-code ${statusClass(resp.status)}">${resp.status ?? "ERR"}</span>
           <div class="detail-actions">
             <span class="runall-status" id="runall-status">${runAllStatusHTML(d)}</span>
-            <button type="button" id="runall-btn" class="runall-btn" title="Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns and the walkthrough. Ones already written are skipped.">${ICON_CLAUDE} Run all AI</button>
+            <button type="button" id="runall-btn" class="runall-btn" title="Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns and the walkthrough. Ones already written are skipped.">${ICON_CLAUDE} Run all AI<span class="ra-done" aria-hidden="true">✓</span></button>
             <a href="/api/requests/${d.id}/export.md" download><button title="Markdown document of this endpoint, with EXPLAIN details">Export .md</button></a>
             <a href="/api/requests/${d.id}/export.json" download><button>Export .json</button></a>
           </div>
@@ -1131,6 +1174,7 @@
       <div class="tab-body" id="tab-body"></div>`;
     $("#runall-btn").onclick = () => runAllAI(d);
     paintRunAll(d);
+    if (state.aiMissing[d.id] === undefined) { state.aiMissing[d.id] = null; aiNeeds(d).then(() => paintRunAllBtn(d), () => { delete state.aiMissing[d.id]; }); }
     $("#detail .tabs").onclick = (e) => {
       const b = e.target.closest("button[data-tab]");
       if (!b) return;
@@ -1315,12 +1359,11 @@
     const box = $("#runall-status"), btn = $("#runall-btn");
     if (box) box.innerHTML = runAllStatusHTML(d);
     if (btn) btn.disabled = Object.values(state.runAll[d.id] || {}).includes("running");
+    paintRunAllBtn(d);
   }
 
-  async function runAllAI(d) {
-    const r = state.runAll[d.id] = { api: "running", tables: "running", functions: "running", walk: "running", errors: {} };
-    paintRunAll(d);
-    // What's already written: fetch each status (cheap), then write only the missing ones, all at once.
+  // What each AI step needs for this request: true = missing, false = written (or being written), null = n/a.
+  async function aiNeeds(d) {
     const [apiSt, tblSt, fnSt, walkSt] = await Promise.all([
       api("/api/endpoint-summary?" + apiQuery(d)).catch(() => null),
       api(`/api/requests/${d.id}/table-summaries`).catch(() => null),
@@ -1331,6 +1374,61 @@
     if (tblSt) state.tableSum[d.id] = tblSt;
     if (fnSt) state.ai[d.id] = fnSt;
     if (walkSt) state.walk[d.id] = walkSt;
+    const need = {
+      api: !d.calls ? null : !apiSt ? true : apiSt.generating ? false : !apiSt.summary || !!apiSt.stale,
+      tables: !tblSt || !Object.keys(tblSt.summaries || {}).length ? null : Object.values(tblSt.summaries || {}).some((v) => !v),
+      functions: !fnSt || !fnSt.has_project_root ? null : fnSt.pending_functions > 0,
+      walk: !walkSt || !walkSt.lines_recorded ? null : walkSt.generating ? false : !walkSt.walkthrough,
+    };
+    state.aiMissing[d.id] = Object.values(need).some((v) => v === true);
+    return need;
+  }
+  // The Run all AI button has waves while some AI summary is missing: low and slow while waiting, higher and
+  // faster while running; once everything is written they slow down, sink and disappear. Driven per frame so
+  // speed and height change smoothly.
+  const waves = {};  // request id -> { level, speed, x1, x2 }
+  let wavesRAF = 0, wavesT = 0;
+  const WAVE_IDLE = { level: 0.3, speed: 14 }, WAVE_RUN = { level: 0.78, speed: 75 };
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  function paintRunAllBtn(d) {
+    const running = Object.values(state.runAll[d.id] || {}).includes("running");
+    if ((running || state.aiMissing[d.id] === true) && !waves[d.id]) waves[d.id] = { level: 0, speed: WAVE_IDLE.speed, x1: 0, x2: 0 };
+    const btn = $("#runall-btn");
+    if (btn && state.detail?.id === d.id) {
+      btn.classList.toggle("running", running);
+      // Everything already written: a check on the button says so.
+      const done = !running && state.aiMissing[d.id] === false;
+      btn.classList.toggle("all-done", done);
+      btn.title = done ? "All AI summaries for this request are written (API summary, table summaries, function breakdowns, walkthrough). Click to check again; nothing is rewritten."
+        : "Write every AI summary this request doesn't have yet: API summary, table summaries, function breakdowns and the walkthrough. Ones already written are skipped.";
+    }
+    if (!wavesRAF) { wavesT = performance.now(); wavesRAF = requestAnimationFrame(tickWaves); }
+  }
+  function tickWaves(now) {
+    const dt = Math.min(1, (now - wavesT) / 1000);
+    wavesT = now;
+    const d = state.detail, btn = $("#runall-btn"), w = d && waves[d.id];
+    if (!d || !w || !btn) { wavesRAF = 0; if (btn) btn.classList.remove("waves"); return; }
+    const running = Object.values(state.runAll[d.id] || {}).includes("running");
+    const target = running ? WAVE_RUN : state.aiMissing[d.id] === true ? WAVE_IDLE : { level: 0, speed: 0 };
+    const k = running ? 2.4 : target.level ? 1.6 : 4.5;  // rise quickly, settle back; once done, gone in about a second
+    const ease = 1 - Math.exp(-dt * k);  // the same feel at any frame rate
+    w.level += (target.level - w.level) * ease;
+    w.speed += (target.speed - w.speed) * ease;
+    if (!reduceMotion.matches) { w.x1 = (w.x1 + w.speed * dt) % 48; w.x2 = (w.x2 - w.speed * 0.7 * dt) % 48; }
+    btn.classList.add("waves");
+    btn.style.setProperty("--wv-h", w.level.toFixed(3));
+    btn.style.setProperty("--wv-x1", w.x1.toFixed(1) + "px");
+    btn.style.setProperty("--wv-x2", w.x2.toFixed(1) + "px");
+    if (!target.level && w.level < 0.01) { delete waves[d.id]; btn.classList.remove("waves"); wavesRAF = 0; return; }
+    wavesRAF = requestAnimationFrame(tickWaves);
+  }
+
+  async function runAllAI(d) {
+    const r = state.runAll[d.id] = { api: "running", tables: "running", functions: "running", walk: "running", errors: {} };
+    paintRunAll(d);
+    // What's already written: fetch each status (cheap), then write only the missing ones, all at once.
+    const need = await aiNeeds(d);
     const jobs = [];
     const job = (key, missing, run, failed) => {
       if (missing === null) { r[key] = "na"; return; }
@@ -1341,17 +1439,18 @@
         if (err) r.errors[key] = err;
       }, (e) => { r[key] = "error"; r.errors[key] = e.message; }).finally(() => paintRunAll(d)));
     };
-    job("api", !d.calls ? null : !apiSt ? true : apiSt.generating ? false : !apiSt.summary || !!apiSt.stale,
+    job("api", need.api,
       () => regenApiSum(d), () => state.apiSum[apiKeyOf(d)]?.error);
-    const tblMissing = tblSt && Object.values(tblSt.summaries || {}).some((v) => !v);
-    job("tables", !tblSt || !Object.keys(tblSt.summaries || {}).length ? null : tblMissing,
+    job("tables", need.tables,
       () => regenTableSums(d), () => state.tableSum[d.id]?.error);
-    job("functions", !fnSt || !fnSt.has_project_root ? null : fnSt.pending_functions > 0,
+    job("functions", need.functions,
       () => runAI(d.id), () => state.ai[d.id]?.error);
-    job("walk", !walkSt || !walkSt.lines_recorded ? null : walkSt.generating ? false : !walkSt.walkthrough,
+    job("walk", need.walk,
       () => runWalk(d), () => state.walk[d.id]?.error);
     paintRunAll(d);
     await Promise.all(jobs);
+    await aiNeeds(d);
+    paintRunAllBtn(d);
     if (state.detail?.id === d.id && ["tree", "flow", "walk", "tables"].includes(state.tab)) renderTab();
     const failed = RUNALL.filter(([k]) => r[k] === "error").map(([, l]) => l);
     const wrote = RUNALL.filter(([k]) => r[k] === "done").length;
@@ -2107,6 +2206,9 @@
     body.innerHTML = walkHTML(d, st);
     body.onclick = (e) => {
       if (e.target.closest("#walk-run")) { runWalk(d); return; }
+      const pl = e.target.closest("[data-play]"); if (pl) { e.preventDefault(); playWalkFrom(d, pl.dataset.play); return; }
+      if (e.target.closest("#walk-play")) { toggleWalkPlay(d); return; }
+      if (e.target.closest("#walk-stop")) { stopWalk(true); return; }
       const a = e.target.closest("[data-ask]"); if (a) { e.preventDefault(); openAsk(d, a.dataset.ask); return; }
       const f = e.target.closest("[data-fold]");
       if (f) {
@@ -2123,7 +2225,323 @@
       }
       const q = e.target.closest("[data-q]"); if (q) { e.preventDefault(); gotoQuery(+q.dataset.q); }
     };
+    const sp = $("#walk-speed");
+    if (sp) sp.oninput = () => { setWalkSpeed(+sp.value); };
+    if (walkPlay && walkPlay.reqId === d.id) { markWalkItem(false); paintWalkCount(); }
     if (!state.asks[d.id]) loadAsks(d.id);
+  }
+
+  // ---------------------------------------------------------------- walkthrough player
+  // Plays the walkthrough line by line at reading speed: highlights the line here, and moves the code panel
+  // (and with it the file explorer and the values column) to the step that line ran as.
+  let walkPlay = null;  // { reqId, key: "si:ii", sub: code line within it, playing, left: ms of reading left at 1× }
+  // "Always open the code viewer" (toggle in the code panel's header): playing opens the code panel.
+  let walkOpenCode = localStorage.getItem("tracer.walkOpenCode") === "1", walkForceOpen = false;
+  function paintAutoOpen() {
+    const b = $("#side-autoplay");
+    b.setAttribute("aria-pressed", String(walkOpenCode));
+    b.title = walkOpenCode ? "On: the code viewer opens whenever the walkthrough starts playing (click to turn off)" : "Always open the code viewer when the walkthrough starts playing";
+  }
+  $("#side-autoplay").innerHTML = ICONS.autoplay + "<span>Auto-open</span>";
+  paintAutoOpen();
+  $("#side-autoplay").onclick = () => {
+    walkOpenCode = !walkOpenCode;
+    localStorage.setItem("tracer.walkOpenCode", walkOpenCode ? "1" : "0");
+    paintAutoOpen();
+    toast(walkOpenCode ? "The code viewer will open when the walkthrough plays." : "The code viewer won't open by itself.");
+  };
+  const codeOpen = () => !$("#side").classList.contains("hidden");
+  // With the code panel open, a walkthrough line plays through each code line it covers (its steps);
+  // with it closed, the walkthrough line is one stop.
+  function walkSubs() {
+    const st = walkPlay && state.detail && walkStep(state.detail, walkPlay.key);
+    return codeOpen() && st && st.seq != null && st.ks.length > 1 ? st.ks : null;
+  }
+  // Reading time for one code line: the walkthrough line's time shared among its code lines, at least a moment each.
+  const walkSubDwell = (n) => Math.max(900, walkCurDwell() / n);
+  let walkSpeed = +localStorage.getItem("tracer.walkSpeed") || 1;
+  const WALK_WPM = 220;
+  function walkBarHTML(d) {
+    const on = walkPlay && walkPlay.reqId === d.id;
+    return `<div class="walk-bar" id="walk-bar">
+      <button type="button" id="walk-play" class="walk-btn" title="${on && walkPlay.playing ? "Pause" : "Play the walkthrough line by line"}">${on && walkPlay.playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play")}</button>
+      <button type="button" id="walk-stop" class="walk-btn icon" title="Stop" aria-label="Stop"${on ? "" : " disabled"}>${ICONS.stop}</button>
+      <label class="walk-speed" title="Reading speed">Speed <input type="range" id="walk-speed" min="0.5" max="3" step="0.25" value="${walkSpeed}"> <span id="walk-speed-out">${walkSpeed}×</span></label>
+      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Shift+&lt; / Shift+&gt; slower / faster · ↑ / ↓ pause and move one line"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move</span>
+      <span class="walk-pos" id="walk-pos">${on ? walkPosText() : ""}</span>
+    </div>`;
+  }
+  // The walkthrough's lines in play order: top to bottom, as listed.
+  const walkItems = () => [...document.querySelectorAll("#tab-body .walk-item[data-walk]")];
+  function walkPosText() {
+    const items = walkItems(), i = items.findIndex((el) => el.dataset.walk === walkPlay.key);
+    if (i < 0) return "";
+    const subs = walkSubs();
+    return `Line ${i + 1} of ${items.length}` + (subs ? ` · code line ${Math.min(walkPlay.sub, subs.length - 1) + 1} of ${subs.length}` : "");
+  }
+  function paintWalkBar() {
+    const d = state.detail, bar = $("#walk-bar");
+    if (!bar || !d) return;
+    const on = walkPlay && walkPlay.reqId === d.id, playing = on && walkPlay.playing;
+    const b = $("#walk-play");
+    b.innerHTML = playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play");
+    b.title = playing ? "Pause" : "Play the walkthrough line by line";
+    b.classList.toggle("on", playing);
+    $("#walk-stop").disabled = !on;
+    const so = $("#walk-speed-out");
+    if (so) so.textContent = walkBoost && playing ? `${+(walkSpeed * 1.5).toFixed(2)}×` : walkSpeed + "×";
+    $("#walk-pos").textContent = on ? walkPosText() : "";
+  }
+  function setWalkSpeed(v) {
+    walkSpeed = v;
+    localStorage.setItem("tracer.walkSpeed", String(v));
+    const o = $("#walk-speed-out"); if (o) o.textContent = v + "×";
+    if (walkPlay) paintWalkCount();  // the new speed applies to the line being read
+  }
+  // How long to stay on a line at 1×: its words at reading speed, never shorter than a moment.
+  function walkDwell(el) {
+    const words = (el.querySelector(".walk-text")?.textContent || "").trim().split(/\s+/).length;
+    return Math.max(1400, 500 + (words / WALK_WPM) * 60000);
+  }
+  // Time runs per tick so speed changes (the slider, Shift+< / >, holding space) apply to the line being read.
+  const walkRate = () => walkSpeed * (walkBoost ? 1.5 : 1);
+  let walkBoost = false;
+  function toggleWalkPlay(d) {
+    if (walkPlay && walkPlay.reqId === d.id) {
+      walkPlay.playing = !walkPlay.playing;
+      if (walkPlay.playing) {
+        if (walkOpenCode && !codeOpen()) { walkForceOpen = true; syncWalkToCode(); }
+        if (walkPlay.left <= 0) { const subs = walkSubs(); walkPlay.left = subs ? walkSubDwell(subs.length) : walkCurDwell(); }
+        startWalkTicker();
+      } else stopWalkTicker();
+      paintWalkBar(); paintWalkCount();
+      return;
+    }
+    const first = walkItems()[0];
+    if (first) playWalkFrom(d, first.dataset.walk);
+  }
+  function playWalkFrom(d, key, paused) {
+    stopWalkTicker();
+    walkPlay = { reqId: d.id, key, sub: 0, playing: !paused, left: 0 };
+    if (!paused && walkOpenCode) walkForceOpen = true;
+    goWalkKey(key);
+    if (!paused) startWalkTicker();
+    paintWalkBar();
+  }
+  function stopWalk(clear) {
+    if (!walkPlay) return;
+    stopWalkTicker();
+    walkPlay = null;
+    if (clear) {
+      document.querySelectorAll("#tab-body .walk-item.playing").forEach((el) => el.classList.remove("playing"));
+      document.querySelectorAll("#tab-body .walk-count").forEach((el) => el.remove());
+    }
+    paintWalkBar();
+  }
+  const walkCurEl = () => walkPlay && document.querySelector(`#tab-body .walk-item[data-walk="${walkPlay.key}"]`);
+  const walkCurDwell = () => { const el = walkCurEl(); return el ? walkDwell(el) : 1400; };
+  // Move to a line: highlight it, sync the code panel, and start its countdown.
+  // sub: which of its code lines to start on.
+  function goWalkKey(key, sub = 0) {
+    walkPlay.key = key;
+    walkPlay.sub = sub;
+    markWalkItem(true);
+    const subs = walkSubs();
+    walkPlay.left = subs ? walkSubDwell(subs.length) : walkCurDwell();
+    paintWalkCount();
+  }
+  // Move to another code line of the same walkthrough line.
+  function goWalkSub(sub) {
+    walkPlay.sub = sub;
+    syncWalkToCode();
+    walkPlay.left = walkSubDwell(walkSubs()?.length || 1);
+    paintWalkCount(); paintWalkBar();
+  }
+  let walkTicker = 0, walkTickT = 0;
+  function startWalkTicker() {
+    stopWalkTicker();
+    walkTickT = performance.now();
+    walkTicker = setInterval(tickWalk, 100);
+  }
+  function stopWalkTicker() { clearInterval(walkTicker); walkTicker = 0; }
+  function tickWalk() {
+    const now = performance.now(), dt = now - walkTickT;
+    walkTickT = now;
+    const d = state.detail;
+    // Leaving the walkthrough (another tab or request) stops the player.
+    if (!walkPlay || !d || d.id !== walkPlay.reqId || state.tab !== "walk") { stopWalk(false); return; }
+    if (!walkPlay.playing) return;
+    walkPlay.left -= dt * walkRate();
+    if (walkPlay.left <= 0) nextWalk(); else paintWalkCount();
+  }
+  // Where play stops, in order. Code panel closed: each walkthrough line. Open: each code line, in the
+  // order they ran; a walkthrough line whose code lines are on both sides of a call comes back after the
+  // called function's lines, like stepping back out to the caller.
+  function walkStops() {
+    const d = state.detail, items = walkItems();
+    if (!codeOpen()) return items.map((el) => ({ key: el.dataset.walk, sub: 0 }));
+    const out = [];
+    let last = 0;
+    items.forEach((el, i) => {
+      const key = el.dataset.walk, st = walkStep(d, key);
+      if (st && st.seq != null && st.ks.length > 1) st.ks.forEach((k, sub) => out.push({ key, sub, seq: (last = st.node.seq[k][1]), i }));
+      else out.push({ key, sub: 0, seq: st && st.seq != null ? (last = st.seq) : last, i });  // no step: stays where it's listed
+    });
+    return out.sort((a, b) => a.seq - b.seq || a.i - b.i);
+  }
+  const walkStopAt = (stops) => { const sub = walkSubs() ? walkPlay.sub : 0; return stops.findIndex((x) => x.key === walkPlay.key && x.sub === sub); };
+  function goWalkStop(x) { if (x.key === walkPlay.key) goWalkSub(x.sub); else goWalkKey(x.key, x.sub); }
+  function nextWalk() {
+    const stops = walkStops(), i = walkStopAt(stops);
+    if (i < 0 || i + 1 >= stops.length) { walkPlay.playing = false; walkPlay.left = 0; stopWalkTicker(); paintWalkBar(); paintWalkCount(); toast("End of the walkthrough."); return; }
+    goWalkStop(stops[i + 1]);
+    paintWalkBar();
+  }
+  // Up / down arrows: pause and move one line; play (space) carries on from there.
+  function stepWalk(delta) {
+    const d = state.detail;
+    if (!walkPlay || walkPlay.reqId !== d.id) return;
+    const stops = walkStops(), i = walkStopAt(stops);
+    const j = Math.max(0, Math.min(stops.length - 1, (i < 0 ? 0 : i) + delta));
+    walkPlay.playing = false;
+    stopWalkTicker();
+    if (j !== i) goWalkStop(stops[j]);
+    paintWalkBar(); paintWalkCount();
+  }
+  // Seconds left on the current line, shown on the line itself.
+  function paintWalkCount() {
+    document.querySelectorAll("#tab-body .walk-count").forEach((x) => x.closest(".walk-item")?.dataset.walk !== walkPlay?.key && x.remove());
+    const el = walkCurEl();
+    if (!el) return;
+    let c = el.querySelector(".walk-count");
+    if (!c) { c = document.createElement("span"); c.className = "walk-count"; el.appendChild(c); }
+    const secs = Math.max(0, Math.ceil(walkPlay.left / walkRate() / 1000));
+    const subs = walkSubs(), part = subs ? `${Math.min(walkPlay.sub, subs.length - 1) + 1}/${subs.length} · ` : "";
+    c.textContent = walkPlay.playing ? `${part}${secs}s` : walkPlay.left > 0 ? `${part}${secs}s · paused` : part.replace(/ · $/, "");
+    c.classList.toggle("paused", !walkPlay.playing);
+    c.classList.toggle("boost", walkPlay.playing && walkBoost);
+    c.title = (subs ? `Code line ${Math.min(walkPlay.sub, subs.length - 1) + 1} of ${subs.length} for this walkthrough line. ` : "") + (walkPlay.playing ? `Moves on in ${secs}s` : "Paused");
+  }
+  function changeWalkSpeed(delta) {
+    const v = Math.max(0.5, Math.min(3, Math.round((walkSpeed + delta) * 4) / 4));
+    setWalkSpeed(v);
+    const sp = $("#walk-speed"); if (sp) sp.value = v;
+    toast(`Speed ${v}×`);
+  }
+
+  // Keys on the walkthrough: space plays / pauses (hold it to read 1.5× faster), Shift+< / > change the
+  // speed by 0.25, ↑ / ↓ pause and move one line.
+  let spaceDown = 0, spaceHold = 0;
+  const typing = (e) => e.target.closest?.("input:not([type=range]), textarea, select, [contenteditable], [role=separator]");
+  document.addEventListener("keydown", (e) => {
+    const d = state.detail;
+    if (state.tab !== "walk" || !d || !$("#walk-bar") || typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === " " || e.code === "Space") {
+      e.preventDefault(); e.stopPropagation();
+      if (e.repeat || spaceDown) return;
+      spaceDown = performance.now();
+      // Held for a moment: speed up while held (starting playback if it was paused).
+      spaceHold = setTimeout(() => {
+        spaceHold = 0;
+        if (!walkPlay || walkPlay.reqId !== d.id) { const first = walkItems()[0]; if (first) playWalkFrom(d, first.dataset.walk); }
+        else if (!walkPlay.playing) toggleWalkPlay(d);
+        walkBoost = true; paintWalkCount(); paintWalkBar();
+      }, 350);
+      return;
+    }
+    if (e.shiftKey && (e.key === ">" || e.key === "<" || e.code === "Period" || e.code === "Comma")) {
+      e.preventDefault();
+      changeWalkSpeed(e.key === ">" || e.code === "Period" ? 0.25 : -0.25);
+      return;
+    }
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && walkPlay && walkPlay.reqId === d.id && !e.shiftKey) {
+      e.preventDefault();
+      stepWalk(e.key === "ArrowDown" ? 1 : -1);
+    }
+  }, true);
+  document.addEventListener("keyup", (e) => {
+    if (!(e.key === " " || e.code === "Space") || !spaceDown) return;
+    e.preventDefault(); e.stopPropagation();
+    spaceDown = 0;
+    if (spaceHold) { clearTimeout(spaceHold); spaceHold = 0; if (state.detail && state.tab === "walk") toggleWalkPlay(state.detail); return; }
+    walkBoost = false;
+    if (walkPlay) { paintWalkCount(); paintWalkBar(); }
+  }, true);
+  addEventListener("blur", () => { if (spaceHold) clearTimeout(spaceHold); spaceHold = 0; spaceDown = 0; walkBoost = false; });
+
+  // Highlight the current line, open the functions it is in, scroll to it, and (sync) move the code panel there.
+  function markWalkItem(sync) {
+    const el = document.querySelector(`#tab-body .walk-item[data-walk="${walkPlay.key}"]`);
+    document.querySelectorAll("#tab-body .walk-item.playing").forEach((x) => x !== el && x.classList.remove("playing"));
+    if (!el) return;
+    el.classList.add("playing");
+    for (let sec = el.closest(".walk-sec"); sec; sec = sec.parentElement.closest(".walk-sec")) {
+      if (!sec.classList.contains("folded")) continue;
+      sec.classList.remove("folded");
+      state.walkFold[walkPlay.reqId]?.delete(+sec.dataset.si);
+      const t = sec.querySelector(":scope > .walk-head .walk-toggle");
+      if (t) { t.textContent = "−"; t.title = "Collapse"; t.setAttribute("aria-expanded", "true"); }
+    }
+    el.scrollIntoView({ block: "center", behavior: reduceMotion.matches ? "auto" : "smooth" });
+    if (sync) syncWalkToCode();
+  }
+  // The step each walkthrough line ran as, worked out once per walkthrough: within a function, each line
+  // takes the first time it ran after the line before it.
+  function walkPlan(d) {
+    const w = state.walk[d.id]?.walkthrough;
+    if (!w) return { steps: new Map() };
+    if (w._plan) return w._plan;
+    const nodes = new Map(walkNodes(d.calls));
+    const steps = new Map();
+    (w.sections || []).forEach((sec, si) => {
+      const node = nodes.get(sec.node), ns = node?.seq || [];
+      const items = sec.items || [];
+      let after = 0;
+      items.forEach((it, ii) => {
+        const key = si + ":" + ii;
+        let k = ns.findIndex(([l, q]) => l === it.line && q > after);
+        if (k < 0) k = ns.findIndex(([l]) => l === it.line);
+        let st = { node, line: it.line, seq: null, ks: [] };
+        if (k >= 0) {
+          // The steps this line covers: up to the next walkthrough line of the same function, so a statement
+          // spread over several lines (Python runs 606, 607, 606) counts as one.
+          const later = new Set(items.slice(ii + 1).map((x) => x.line).filter((l) => l !== it.line));
+          const ks = [k];
+          for (let j = k + 1; j < ns.length && ks.length < 60; j++) {
+            if (later.has(ns[j][0]) && ns[j + 1]?.[0] !== it.line) break;  // 606 → 607 → 606 is still line 606
+            ks.push(j);
+          }
+          after = ns[ks[ks.length - 1]][1];
+          st = { node, line: it.line, seq: ns[k][1], ks };
+        }
+        steps.set(key, st);
+      });
+    });
+    const plan = { steps };
+    Object.defineProperty(w, "_plan", { value: plan, enumerable: false });  // kept out of JSON
+    return plan;
+  }
+  const walkStep = (d, key) => walkPlan(d).steps.get(key) || null;
+  function walkNodes(root) {
+    const out = [];
+    (function walk(n) { for (const c of n.children || []) { out.push([c.id, c]); walk(c); } })(root || { children: [] });
+    return out;
+  }
+  function syncWalkToCode() {
+    const d = state.detail;
+    const st = walkStep(d, walkPlay.key), force = walkForceOpen;
+    walkForceOpen = false;
+    if (!st || !(st.line > 0) || (!codeOpen() && !force)) return;
+    // the code line being played: one of the walkthrough line's steps, or the whole line when it has one
+    let seq = st.seq, line = st.line, ks = st.ks;
+    if (st.seq != null && st.ks.length > 1) {
+      const k = st.ks[Math.min(walkPlay.sub || 0, st.ks.length - 1)];
+      [line, seq] = st.node.seq[k]; ks = [k];
+    }
+    if (side.valsOpen) side.stepVals = seq != null ? { reqId: d.id, seq, ks } : null;
+    if (seq != null && side.reqId === d.id && !side.part && sideIdx() && codeOpen()) goStep(seq, true);  // the playing line sits in the middle of the code
+    else openSide(d.id, st.node.file, line, seq != null ? { seq, node: st.node } : {});
+    if (side.valsOpen) renderVals();
   }
 
   async function runWalk(d) {
@@ -2494,30 +2912,55 @@
     const info = {};
     (function index(n, depth) { for (const c of n.children || []) { info[c.id] = { fn: c.fn, file: c.file, line: c.line, depth }; index(c, depth + 1); } })(d.calls, 0);
     const asked = askCounts(d.id);
-    // Nest the sections by call depth, like threaded comments: each function's lines, then the functions it called.
+    // Nest each function right under the line that called it, like threaded comments, so reading top to bottom
+    // follows the order the code ran: line 35 calls get_token, so get_token's lines come before line 39.
     const fold = state.walkFold[d.id] || (state.walkFold[d.id] = new Set());
-    const root = { kids: [] }, stack = [{ depth: -1, node: root }];
-    (w.sections || []).forEach((sec, si) => {
-      const n = info[sec.node] || { fn: "function", file: "", depth: 0 };
-      const node = { sec, si, n, kids: [] };
-      while (stack[stack.length - 1].depth >= n.depth) stack.pop();
-      stack[stack.length - 1].node.kids.push(node);
-      stack.push({ depth: n.depth, node });
+    const nodes = new Map(walkNodes(d.calls)), parents = traceIndex(d).parents, plan = walkPlan(d);
+    const secOf = new Map();
+    (w.sections || []).forEach((sec, si) => { if (!secOf.has(sec.node)) secOf.set(sec.node, si); });
+    const entries = (w.sections || []).map((sec, si) => ({ sec, si, n: info[sec.node] || { fn: "function", file: "", depth: 0 }, kids: [], at: new Map(), tail: [], order: 0 }));
+    const root = { kids: [] };
+    entries.forEach((e) => {
+      // The nearest calling function that has its own section, and the call that leads here from it.
+      let child = nodes.get(e.sec.node), p = child && parents.get(child.id);
+      while (p && !(secOf.has(p.id) && secOf.get(p.id) !== e.si)) { child = p; p = parents.get(p.id); }
+      e.order = child?.call_seq ?? nodes.get(e.sec.node)?.seq?.[0]?.[1] ?? 1e9;
+      if (!p) { root.kids.push(e); return; }
+      const pe = entries[secOf.get(p.id)], items = pe.sec.items || [], ns = p.seq || [];
+      pe.kids.push(e);
+      // The caller's walkthrough line that made this call: the one whose steps include the call, else the same line.
+      let at = child.call_seq != null ? items.findIndex((_, ii) => (plan.steps.get(pe.si + ":" + ii)?.ks || []).some((j) => ns[j]?.[1] === child.call_seq)) : -1;
+      if (at < 0) at = items.findIndex((it) => it.line === child.call_line);
+      if (at < 0 && child.call_seq != null) {
+        for (let ii = items.length - 1; ii >= 0; ii--) { const q = plan.steps.get(pe.si + ":" + ii)?.seq; if (q != null && q <= child.call_seq) { at = ii; break; } }
+      }
+      if (at < 0) pe.tail.push(e);
+      else { if (!pe.at.has(at)) pe.at.set(at, []); pe.at.get(at).push(e); }
     });
+    const byOrder = (x, y) => x.order - y.order || x.si - y.si;
+    root.kids.sort(byOrder);
+    entries.forEach((e) => { e.tail.sort(byOrder); for (const list of e.at.values()) list.sort(byOrder); });
     const countAll = (x) => x.kids.reduce((a, k) => a + 1 + countAll(k), 0);
-    const renderSec = ({ sec, si, n, kids }) => {
-      const items = (sec.items || []).map((it, ii) => `<li class="walk-item ${esc(it.status)}" data-walk="${si}:${ii}">
+    const renderSec = (e) => {
+      const { sec, si, n, kids } = e;
+      let items = "";
+      (sec.items || []).forEach((it, ii) => {
+        items += `<li class="walk-item ${esc(it.status)}" data-walk="${si}:${ii}">
           <span class="walk-icon" title="${esc(it.status)}">${WALK_ICONS[it.status] || "•"}</span>
           <span class="walk-line">L${it.line}</span>
-          <span class="walk-text">${md(it.text)}${it.query >= 1 && d.queries[it.query - 1] ? ` <a href="#" data-q="${it.query - 1}" class="chip db">#${it.query}</a>` : ""}${it.line > 0 ? ` <span class="walk-ref">${refIcons(n.file, it.line)}${askIcon(si, ii, asked.get(sec.node + ":" + it.line))}</span>` : ""}</span>
-        </li>`).join("");
+          <span class="walk-text">${md(it.text)}${it.query >= 1 && d.queries[it.query - 1] ? ` <a href="#" data-q="${it.query - 1}" class="chip db">#${it.query}</a>` : ""}<span class="walk-ref"><button type="button" class="walk-play-here" data-play="${si}:${ii}" title="Play the walkthrough from this line" aria-label="Play from this line">${ICONS.play}</button>${it.line > 0 ? refIcons(n.file, it.line) + askIcon(si, ii, asked.get(sec.node + ":" + it.line)) : ""}</span></span>
+        </li>`;
+        const called = e.at.get(ii);
+        if (called) items += `</ul>${called.map(renderSec).join("")}<ul class="walk-items">`;
+      });
+      items = `<ul class="walk-items">${items}</ul>`.replace(/<ul class="walk-items"><\/ul>/g, "");
       const inside = countAll({ kids });
       const folded = fold.has(si);
       const summary = `${(sec.items || []).length} line${(sec.items || []).length === 1 ? "" : "s"}${inside ? ` · ${inside} call${inside === 1 ? "" : "s"} inside` : ""}`;
       return `<div class="walk-sec${folded ? " folded" : ""}" data-si="${si}">
         <div class="walk-head"><button type="button" class="walk-toggle" data-fold="${si}" aria-expanded="${!folded}" title="${folded ? "Expand" : "Collapse"}">${folded ? "+" : "−"}</button><span class="fn">${esc(n.fn)}</span> <span class="muted mono" style="font-size:11.5px">${esc(n.file)}${n.line ? ":" + n.line : ""}</span> ${refIcons(n.file, n.line)}<span class="walk-folded-note">${summary}</span></div>
         <div class="walk-body"><button type="button" class="walk-thread" data-fold="${si}" title="Collapse ${esc(n.fn)}" aria-label="Collapse ${esc(n.fn)}"></button>
-          <div class="walk-inner"><ul class="walk-items">${items}</ul>${kids.map(renderSec).join("")}</div></div></div>`;
+          <div class="walk-inner">${items}${e.tail.map(renderSec).join("")}</div></div></div>`;
     };
     const sections = root.kids.map(renderSec).join("");
     return `<div class="section"><h3>What happened <span class="chip ai">AI</span></h3>${err}
@@ -2525,6 +2968,7 @@
         <div class="ai-meta">Written by Claude Code (${esc(modelName(st.model))}) from the recorded execution. It can be wrong, so check the code for anything important.
           <button id="walk-run" class="ghost">Write again</button></div></div>
       <div class="legend walk-legend"><span>✓ passed</span><span>✗ failed / stopped</span><span>! exception</span><span>⛁ query</span><span>↩ return</span></div>
+      ${walkBarHTML(d)}
       <div class="walk">${sections}</div>`;
   }
 
@@ -2594,7 +3038,32 @@
     else if (state.selected) history.replaceState(null, "", `#/requests/${state.selected}/${state.tab}`);
   }
   document.querySelector(".views").onclick = (e) => { const b = e.target.closest("button"); if (b) setView(b.dataset.view); };
-  $("#request-list").onclick = (e) => { const li = e.target.closest("li[data-id]"); if (li) select(li.dataset.id, { keepTab: true }); };
+  $("#request-list").onclick = (e) => {
+    const del = e.target.closest("[data-del]");
+    if (del) { e.stopPropagation(); deleteTrace(del.dataset.del); return; }
+    const li = e.target.closest("li[data-id]"); if (li) select(li.dataset.id, { keepTab: true });
+  };
+  async function deleteTrace(id) {
+    const r = state.requests.find((x) => x.id === id);
+    if (!confirm(`Delete this trace${r ? ` (${r.method} ${r.path})` : ""}? Its values, questions and chats go with it. This can't be undone.`)) return;
+    try { await api(`/api/requests/${id}`, { method: "DELETE" }); }
+    catch (e) { toast(e.message, true); return; }
+    removeTrace(id);
+  }
+  // Drop a deleted trace from the list (here, or in another tab via the "deleted" event).
+  function removeTrace(id) {
+    const i = state.requests.findIndex((x) => x.id === id);
+    if (i < 0) return;
+    state.requests.splice(i, 1);
+    if (state.selected === id) {
+      state.selected = null; state.detail = null;
+      if (!$("#side").classList.contains("hidden") && side.reqId === id) closeSide();
+      const next = state.requests[Math.min(i, state.requests.length - 1)];
+      if (next) select(next.id, { keepTab: true });
+    }
+    renderList();
+    if (state.view === "endpoints") loadEndpoints();
+  }
   let searchTimer;
   $("#search").oninput = (e) => {
     state.q = e.target.value.trim();
@@ -2678,6 +3147,7 @@
       if (state.view === "endpoints") loadEndpoints();
     });
     es.addEventListener("cleared", () => { state.selected = null; loadRequests(); });
+    es.addEventListener("deleted", (ev) => removeTrace(JSON.parse(ev.data).id));
     es.onerror = () => { live.className = "live off"; live.lastElementChild.textContent = "reconnecting"; };
   }
 
