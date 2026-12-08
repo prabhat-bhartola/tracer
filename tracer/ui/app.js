@@ -81,6 +81,7 @@
     play: svg('<path d="M5 3.5v9l7-4.5z" fill="currentColor"/>'),
     pause: svg('<path d="M5.5 3.5v9M10.5 3.5v9" stroke-width="2"/>'),
     stop: svg('<rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/>'),
+    loop: svg('<path d="M2.8 7a5 5 0 0 1 8.7-2.9L13 5.6M13 2.6v3h-3M13.2 9a5 5 0 0 1-8.7 2.9L3 10.4M3 13.4v-3h3"/>'),
     trash: svg('<path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.7 8.5h6.6l.7-8.5M6.8 7v4M9.2 7v4"/>'),
     autoplay: svg('<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6.5 5.6v4.8L10.4 8z" fill="currentColor"/>'),
     layers: svg('<path d="M8 2 14 5 8 8 2 5z"/><path d="M2 8l6 3 6-3M2 11l6 3 6-3"/>'),
@@ -209,12 +210,11 @@
     if ("seq" in opts) side.seq = opts.seq;
     if ("node" in opts) side.node = opts.node;
     side.ret = opts.ret || null;
-    if (side.part) { side.part = null; $("#side").classList.remove("showing-part"); $("#side-vsc").disabled = false; if (ask.mode === "req") renderParts(state.chats[ask.reqId]); }
+    if (side.part) { side.part = null; $("#side").classList.remove("showing-part"); $("#side-file").textContent = ""; $("#side-file").title = ""; $("#side-vsc").disabled = false; if (ask.mode === "req") renderParts(state.chats[ask.reqId]); }
     Object.assign(side, { reqId, file, line });
     if (side.valsOpen && side.vals && side.vals.reqId !== reqId) { side.vals = null; renderVals(); }
     showSide();
     revealInTree(file);
-    if (!$("#side").classList.contains("stacked")) { $("#side-file").textContent = `${file}:${line}`; $("#side-file").title = file; }
     const body = $("#side-body");
     const key = reqId + "|" + file;
     if (!side.cache[key]) {
@@ -289,7 +289,7 @@
   }
   // Line-number column: room for the numbers and, before them, the arrow on lines that call a function.
   const lnWidth = (count) => `calc(${String(count).length}ch + 28px)`;
-  const CALL_ICON = '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h5a2.75 2.75 0 0 1 0 5.5H3.5"/><path d="M5 6.8 3.2 8.5 5 10.2"/></svg>';
+  const CALL_ICON = '<svg viewBox="0 0 12 12" width="11" height="11" style="transform:scaleX(-1)" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h5a2.75 2.75 0 0 1 0 5.5H3.5"/><path d="M5 6.8 3.2 8.5 5 10.2"/></svg>';
   function callIcon(list) {
     const fns = [...new Set((list || []).map((c) => shortFn(c.fn)))];
     return `<span class="call-ic" title="Goes into ${esc(fns.slice(0, 4).join(", "))}${fns.length > 4 ? ", …" : ""} and comes back to this line">${CALL_ICON}</span>`;
@@ -463,7 +463,6 @@
     markJump(body, idx, cur, curLine);
     const target = document.getElementById("src-" + (curLine || side.line));
     if (target) target.classList.add(curLine ? "step" : "target");
-    if (!$("#side").classList.contains("stacked")) { $("#side-file").textContent = `${file}:${curLine || side.line}`; $("#side-file").title = file; }
     $("#side-out").disabled = !canStepOut();
     $("#side-prev").disabled = $("#side-next").disabled = !(idx && idx.total);
     const ranCount = seqs ? seqs.size : Object.keys(side.cache[side.reqId + "|" + file]?.ran || {}).length;
@@ -658,26 +657,20 @@
     const prev = side.chain || [], left = keys.length < cards.length && keep === keys.length ? prev[prev.length - 1] : null;
     side.chain = chain;
     if (left) leaveCard(left, el.style.getPropertyValue("--stack-x"), el.style.getPropertyValue("--stack-y"));
+    paintPath();
     if (!frames.length) {
       el.classList.remove("stacked");
-      if (!side.part) { $("#side-file").textContent = `${side.file}:${side.seq ? stepLine() : side.line}`; $("#side-file").title = side.file; }
       noteLive(); return;
     }
-    // the header belongs to the original viewer: it keeps that viewer's file, where it made its call
-    $("#side-file").textContent = `${frames[0].file}:${chain[1].call_line ?? ""}`;
-    $("#side-file").title = frames[0].file;
     // each newer viewer opens below the path bar of the one before, so every path bar stays in view
-    const H = el.clientHeight, n = frames.length, bar = Math.min(24, n > 1 ? (H * 0.4) / (n - 1) : 24);
-    const ty = (k) => (k > 1 ? (k - 1) * bar : 0);
+    const H = el.clientHeight, n = frames.length, bar = Math.min(24, (H * 0.4) / n);
+    const ty = (k) => k * bar;
     // Each newer viewer covers its caller up to the caller's line numbers, which stay in view on the left.
     const xs = [0];
     frames.forEach((f, i) => xs.push(xs[i] + lnColPx(f.file) + (i ? 1 : 0)));
     el.classList.add("stacked");
     el.style.setProperty("--stack-x", xs[frames.length] + "px");
     el.style.setProperty("--stack-y", ty(n) + "px");
-    const cur = chain[chain.length - 1], line = side.seq ? stepLine() : side.line;
-    $("#stack-path").innerHTML = `<span class="mono">${esc(side.file)}${line ? ":" + line : ""}</span>${cur ? `<span class="stack-fn">${esc(shortFn(cur.fn))}</span>` : ""}`;
-    $("#stack-path").title = side.file;
     for (let i = keep; i < frames.length; i++) {
       const f = frames[i], callee = chain[i + 1];
       const card = document.createElement("div");
@@ -685,8 +678,10 @@
       Object.assign(card.dataset, { key: keys[i], i, frame: f.id, file: f.file, line: callee.call_line ?? "" });
       card.style.left = xs[i] + "px"; card.style.top = ty(i) + "px";  // placed before it's filled and anchored
       card.title = `${f.file}:${callee.call_line ?? ""}: back to ${f.fn}, where it called ${callee.fn}`;
-      // the first caller is the original viewer (its file is in the header); each newer one has its path on top
-      card.innerHTML = (i ? `<div class="stack-head"><span class="mono">${esc(f.file)}:${callee.call_line ?? ""}</span><span class="stack-fn">${esc(shortFn(f.fn))}</span></div>` : "") + `<div class="stack-body"></div>`;
+      // every viewer has its path bar on top: file, line, function and the line's steps (the call's one marked)
+      let at = null;
+      for (const [, q] of f.seq || []) if (callee.call_seq != null && q <= callee.call_seq) at = q;
+      card.innerHTML = `<div class="stack-head">${pathHTML(f.file, callee.call_line, f, at)}</div><div class="stack-body"></div>`;
       box.appendChild(card);
       // the card for the function you just stepped out of keeps your scroll position; others centre the call
       fillStackCard(card, f, callee, was.get(String(f.id)) || (pushed && i === frames.length - 1 ? liveScroll.get(side.reqId + "|" + f.file) : null));
@@ -714,6 +709,33 @@
   }
   // A caller's card: its file, read only, with the lines that ran and the calling line marked. It opens where
   // the live view was (at), else with the calling line centred.
+  // The path bar on top of a viewer: file:line and function on the left; on the right, every step that line
+  // ran as (the line's step cell only has room for one), with the one we're at highlighted. Click one to go there.
+  const PATH_STEPS_MAX = 400;
+  function pathHTML(file, line, node, active) {
+    const idx = sideIdx(), all = (line && idx?.fileSeq.get(file)?.get(line)) || [];
+    let list = all, cut = "";
+    if (all.length > PATH_STEPS_MAX) {  // a line in a long loop: the steps around the current one
+      const a = Math.max(0, Math.min(all.length - PATH_STEPS_MAX, all.indexOf(active) - PATH_STEPS_MAX / 2));
+      list = all.slice(a, a + PATH_STEPS_MAX);
+      cut = `<span class="sq-more" title="${all.length} steps in all; showing ${PATH_STEPS_MAX} around this one">${all.length} steps</span>`;
+    }
+    const steps = list.map((q) => `<button type="button" class="sq${q === active ? " active" : ""}" data-seq="${q}">${q}</button>`).join("");
+    return `<span class="mono path-file" title="${esc(file)}">${esc(file)}${line ? ":" + line : ""}</span>${node ? `<span class="stack-fn">${esc(shortFn(node.fn))}</span>` : ""}` +
+      `<span class="path-steps" title="${all.length > 1 ? `This line ran ${all.length} times` : ""}">${cut}${steps}</span>`;
+  }
+  function paintPath() {
+    const el = $("#stack-path");
+    if (!el) return;
+    const idx = sideIdx(), cur = side.seq && idx?.steps[side.seq];
+    el.innerHTML = pathHTML(side.file, side.seq ? stepLine() : side.line, cur ? cur.node : side.node, side.seq);
+    const steps = el.querySelector(".path-steps"), on = steps?.querySelector(".sq.active");
+    if (on) {  // keep the current step in view without scrolling anything else
+      const l = on.offsetLeft - steps.offsetLeft, r = l + on.offsetWidth;
+      if (l < steps.scrollLeft || r > steps.scrollLeft + steps.clientWidth) steps.scrollLeft = l - steps.clientWidth / 2;
+    }
+  }
+  $("#stack-path").addEventListener("click", (e) => { const b = e.target.closest("[data-seq]"); if (b) goStep(+b.dataset.seq, true); });
   // Line the cards and the live viewer up so each covers the one under it up to that one's line numbers,
   // measured from the rendered cards (estimated for a card whose file isn't drawn yet).
   function placeStack() {
@@ -2812,9 +2834,10 @@
     body.innerHTML = walkHTML(d, st);
     body.onclick = (e) => {
       if (e.target.closest("#walk-run")) { runWalk(d); return; }
-      const pl = e.target.closest("[data-play]"); if (pl) { e.preventDefault(); playWalkFrom(d, pl.dataset.play); return; }
+      const pl = e.target.closest("[data-play]"); if (pl) { e.preventDefault(); playWalkFrom(d, pl.dataset.play, !walkAuto); return; }
       if (e.target.closest("#walk-play")) { toggleWalkPlay(d); return; }
-      if (e.target.closest("#walk-play-view")) { const k = walkViewKey(d); if (k) playWalkFrom(d, k); else toast("The walkthrough has no lines in the endpoint's own code."); return; }
+      if (e.target.closest("#walk-auto")) { toggleWalkAuto(); return; }
+      if (e.target.closest("#walk-play-view")) { const k = walkViewKey(d); if (k) playWalkFrom(d, k, !walkAuto); else toast("The walkthrough has no lines in the endpoint's own code."); return; }
       if (e.target.closest("#walk-stop")) { stopWalk(true); return; }
       const a = e.target.closest("[data-ask]"); if (a) { e.preventDefault(); openAsk(d, a.dataset.ask); return; }
       const f = e.target.closest("[data-fold]");
@@ -2867,15 +2890,30 @@
   // Reading time for one code line: the walkthrough line's time shared among its code lines, at least a moment each.
   const walkSubDwell = (n) => Math.max(900, walkCurDwell() / n);
   let walkSpeed = +localStorage.getItem("tracer.walkSpeed") || 1;
+  // Autoplay (remembered): starting from a line (Play from start / endpoint, a line's ▶) plays on by itself.
+  // Off: it goes to that line and waits; ↑ / ↓ (Ctrl to step over) move, Space or Resume plays.
+  let walkAuto = localStorage.getItem("tracer.walkAuto") !== "0";
+  const walkAutoTitle = () => walkAuto ? "Autoplay on: Play from start / endpoint plays on by itself (click to turn off and move with ↑ / ↓ instead)"
+    : "Autoplay off: Play from start / endpoint goes to that line and waits; move with ↑ / ↓ (Ctrl+↑ / ↓ steps over), Space plays";
+  function toggleWalkAuto() {
+    walkAuto = !walkAuto;
+    localStorage.setItem("tracer.walkAuto", walkAuto ? "1" : "0");
+    if (!walkAuto && walkPlay?.playing) { walkPlay.playing = false; stopWalkTicker(); paintWalkCount(); }
+    const b = $("#walk-auto");
+    if (b) { b.classList.toggle("on", walkAuto); b.setAttribute("aria-pressed", String(walkAuto)); b.title = walkAutoTitle(); }
+    paintWalkBar();
+    toast(walkAuto ? "Autoplay on" : "Autoplay off: move with ↑ / ↓");
+  }
   const WALK_WPM = 220;
   function walkBarHTML(d) {
     const on = walkPlay && walkPlay.reqId === d.id;
     return `<div class="walk-bar" id="walk-bar">
       <button type="button" id="walk-play" class="walk-btn" title="${on && walkPlay.playing ? "Pause" : on ? "Resume" : "Play the walkthrough from the start, line by line"}">${on && walkPlay.playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play from start")}</button>
       ${walkViewButton(d)}
+      <button type="button" id="walk-auto" class="walk-btn icon${walkAuto ? " on" : ""}" aria-pressed="${walkAuto}" title="${walkAutoTitle()}" aria-label="Autoplay">${ICONS.loop}</button>
       <button type="button" id="walk-stop" class="walk-btn icon" title="Stop" aria-label="Stop"${on ? "" : " disabled"}>${ICONS.stop}</button>
       <label class="walk-speed" title="Reading speed">Speed <input type="range" id="walk-speed" min="0.5" max="3" step="0.25" value="${walkSpeed}"> <span id="walk-speed-out">${walkSpeed}×</span></label>
-      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Shift+&lt; / Shift+&gt; slower / faster · ↑ / ↓ pause and move one line"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move</span>
+      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Shift+&lt; / Shift+&gt; slower / faster · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ move without going into the functions a line calls"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
       <span class="walk-pos" id="walk-pos">${on ? walkPosText() : ""}</span>
     </div>`;
   }
@@ -2919,9 +2957,20 @@
     const subs = walkSubs();
     return `Line ${i + 1} of ${items.length}` + (subs ? ` · code line ${Math.min(walkPlay.sub, subs.length - 1) + 1} of ${subs.length}` : "");
   }
+  // the play bar spreads to the pane's full width once it's stuck at the top (like a sheet opening up)
+  function syncWalkStuck() {
+    const bar = $("#walk-bar"), pane = $("#detail");
+    if (!bar || !pane) return;
+    const stuck = pane.scrollTop > 0 && bar.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientTop < 1;
+    if (stuck !== bar.classList.contains("stuck")) bar.classList.toggle("stuck", stuck);
+    const walk = $("#tab-body .walk");  // the walkthrough's section cards spread out with it
+    if (walk && stuck !== walk.classList.contains("wide")) walk.classList.toggle("wide", stuck);
+  }
+  $("#detail").addEventListener("scroll", syncWalkStuck, { passive: true });
   function paintWalkBar() {
     const d = state.detail, bar = $("#walk-bar");
     if (!bar || !d) return;
+    syncWalkStuck();
     const on = walkPlay && walkPlay.reqId === d.id, playing = on && walkPlay.playing;
     const b = $("#walk-play");
     b.innerHTML = playing ? ICONS.pause + " Pause" : ICONS.play + (on ? " Resume" : " Play from start");
@@ -2958,12 +3007,13 @@
       return;
     }
     const first = walkItems()[0];
-    if (first) playWalkFrom(d, first.dataset.walk);
+    if (first) playWalkFrom(d, first.dataset.walk, !walkAuto);
   }
+  // paused: go to the line and wait there (Autoplay off); the code panel still opens if Auto-open is on.
   function playWalkFrom(d, key, paused) {
     stopWalkTicker();
     walkPlay = { reqId: d.id, key, sub: 0, playing: !paused, left: 0, rid: null };
-    if (!paused && walkOpenCode) walkForceOpen = true;
+    if (walkOpenCode) walkForceOpen = true;
     goWalkKey(key);
     if (!paused) startWalkTicker();
     paintWalkBar();
@@ -3029,6 +3079,22 @@
       if (st && st.seq != null && st.ks.length > 1) st.ks.forEach((k, sub) => out.push({ key, sub, seq: (last = st.node.seq[k][1]), i }));
       else out.push({ key, sub: 0, seq: st && st.seq != null ? (last = st.seq) : last, i });  // no step: stays where it's listed
     });
+    // A function the walkthrough describes once but that ran several times (it says "called twice more"):
+    // its other calls are played too, code line by code line, under the walkthrough lines of the call it describes.
+    const secs = state.walk[d.id]?.walkthrough?.sections || [], nodes = new Map(walkNodes(d.calls));
+    const described = new Map(), withSec = new Set(secs.map((x) => x.node));
+    secs.forEach((sec, si) => { const n = nodes.get(sec.node); if (n && !described.has(n.fn + "|" + n.file)) described.set(n.fn + "|" + n.file, si); });
+    for (const [, n] of nodes) {
+      const si = described.get(n.fn + "|" + n.file);
+      if (si == null || withSec.has(n.id) || !n.seq?.length) continue;
+      const lineKey = new Map();
+      (secs[si].items || []).forEach((it, ii) => {
+        const key = si + ":" + ii, st = walkStep(d, key);
+        if (!lineKey.has(it.line)) lineKey.set(it.line, key);
+        for (const k of st?.ks || []) { const l = st.node.seq[k][0]; if (!lineKey.has(l)) lineKey.set(l, key); }
+      });
+      n.seq.forEach(([l, q], j) => out.push({ key: lineKey.get(l) || si + ":0", sub: 0, seq: q, i: 1e6, rid: `dup:${n.id}:${j}`, alt: { seq: q } }));
+    }
     out.sort((a, b) => a.seq - b.seq || a.i - b.i);
     // Coming back from a function, play stops on the line that called it before going on (like Next in the
     // code panel). Such a stop belongs to the walkthrough line of that calling line, if it has one.
@@ -3046,6 +3112,14 @@
   }
   const walkStopAt = (stops) => { const sub = walkSubs() ? walkPlay.sub : 0; return stops.findIndex((x) => x.key === walkPlay.key && x.sub === sub && (x.rid || null) === (walkPlay.rid || null)); };
   function goWalkStop(x) {
+    if (x.alt) {  // another call of a described function: show its own code line
+      walkPlay.key = x.key; walkPlay.sub = x.sub; walkPlay.rid = x.rid;
+      markWalkItem(false);
+      if (codeOpen() && side.reqId === walkPlay.reqId && sideIdx()) goStep(x.alt.seq, true);
+      walkPlay.left = 1000;
+      paintWalkCount();
+      return;
+    }
     if (x.ret) {
       walkPlay.key = x.key; walkPlay.sub = x.sub; walkPlay.rid = x.rid;
       markWalkItem(false);
@@ -3068,11 +3142,21 @@
     paintWalkBar();
   }
   // Up / down arrows: pause and move one line; play (space) carries on from there.
-  function stepWalk(delta) {
+  // over (Ctrl+↑ / ↓): skip what runs inside the calls made from this line, and the stop on the way back to it.
+  function stepWalk(delta, over) {
     const d = state.detail;
     if (!walkPlay || walkPlay.reqId !== d.id) return;
     const stops = walkStops(), i = walkStopAt(stops);
-    const j = Math.max(0, Math.min(stops.length - 1, (i < 0 ? 0 : i) + delta));
+    let j = Math.max(0, Math.min(stops.length - 1, (i < 0 ? 0 : i) + delta));
+    const idx = traceIndex(d), here = stops[i];
+    const nodeOf = (x) => x.ret ? x.ret.s.node : idx.steps[x.seq]?.node;
+    const cur = here && nodeOf(here);
+    if (over && cur && codeOpen()) {
+      const inside = (n) => { for (let p = n && idx.parents.get(n.id); p; p = idx.parents.get(p.id)) if (p.id === cur.id) return true; return false; };
+      const skip = (x) => inside(nodeOf(x)) || (x.ret && (delta < 0 || x.seq === here.seq));
+      while (j > 0 && j < stops.length - 1 && skip(stops[j])) j += delta;
+      if (skip(stops[j])) j = i;  // nothing left to step over to in that direction
+    }
     walkPlay.playing = false;
     stopWalkTicker();
     if (j !== i) goWalkStop(stops[j]);
@@ -3086,8 +3170,8 @@
     let c = el.querySelector(".walk-count");
     if (!c) { c = document.createElement("span"); c.className = "walk-count"; (el.querySelector(".walk-text") || el).appendChild(c); }
     const secs = Math.max(0, Math.ceil(walkPlay.left / walkRate() / 1000));
-    const subs = walkSubs(), part = subs ? `${Math.min(walkPlay.sub, subs.length - 1) + 1}/${subs.length} · ` : "";
-    const back = walkPlay.rid ? "back · " : "";
+    const subs = walkPlay.rid?.startsWith("dup:") ? null : walkSubs(), part = subs ? `${Math.min(walkPlay.sub, subs.length - 1) + 1}/${subs.length} · ` : "";
+    const back = !walkPlay.rid ? "" : walkPlay.rid.startsWith("dup:") ? "again · " : "back · ";
     c.textContent = walkPlay.playing ? `${back}${part}${secs}s` : walkPlay.left > 0 ? `${back}${part}${secs}s · paused` : (back + part).replace(/ · $/, "");
     c.classList.toggle("paused", !walkPlay.playing);
     c.classList.toggle("boost", walkPlay.playing && walkBoost);
@@ -3101,12 +3185,13 @@
   }
 
   // Keys on the walkthrough: space plays / pauses (hold it to read 1.5× faster), Shift+< / > change the
-  // speed by 0.25, ↑ / ↓ pause and move one line.
+  // speed by 0.25, ↑ / ↓ pause and move one line, Ctrl+↑ / ↓ move one line without going into calls.
   let spaceDown = 0, spaceHold = 0;
   const typing = (e) => e.target.closest?.("input:not([type=range]), textarea, select, [contenteditable], [role=separator]");
   document.addEventListener("keydown", (e) => {
     const d = state.detail;
-    if (state.tab !== "walk" || !d || !$("#walk-bar") || typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+    const arrow = e.key === "ArrowDown" || e.key === "ArrowUp";  // Ctrl+↑ / ↓ step over calls
+    if (state.tab !== "walk" || !d || !$("#walk-bar") || typing(e) || ((e.ctrlKey || e.metaKey) && !arrow) || e.altKey) return;
     if (e.key === " " || e.code === "Space") {
       e.preventDefault(); e.stopPropagation();
       if (e.repeat || spaceDown) return;
@@ -3127,7 +3212,7 @@
     }
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && walkPlay && walkPlay.reqId === d.id && !e.shiftKey) {
       e.preventDefault();
-      stepWalk(e.key === "ArrowDown" ? 1 : -1);
+      stepWalk(e.key === "ArrowDown" ? 1 : -1, e.ctrlKey || e.metaKey);  // Ctrl: step over calls
     }
   }, true);
   document.addEventListener("keyup", (e) => {

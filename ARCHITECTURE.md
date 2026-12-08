@@ -184,7 +184,7 @@ No framework and no build: `app.js` is one IIFE. Global state lives in two objec
 Routing is the URL hash (`#/requests/<id>/<tab>`). New traces arrive over SSE and are prepended to the
 list. UI preferences are saved in `localStorage` under `tracer.*` (`sideW`, `treeW`, `treeOpen`, `listW`,
 `listCollapsed`, `topCollapsed`, `valsOpen`, `valsW`, `askH`, `sqlH`, `sqlAuto`, `stackCalls`,
-`comments`, `walkSpeed`, `walkOpenCode`, `chatParts`).
+`comments`, `walkSpeed`, `walkOpenCode`, `walkAuto`, `chatParts`).
 
 ### Sections of app.js (search for the comment banners `// ----`)
 
@@ -208,7 +208,7 @@ reads from it; `sideIdx()` returns it for the panel's request.
 (`renderSideFile`), then `markSide()` marks the current step and refreshes everything that depends on it.
 
 * `buildSrc` makes one `.src` element with a `.src-line` row per line: line number (`.ln`, with the
-  rounded call arrow `callIcon` on lines in `callsFrom`), step cell (`.seq-cell`), highlighted code
+  rounded call arrow `callIcon` / `CALL_ICON` on lines in `callsFrom`), step cell (`.seq-cell`), highlighted code
   (`highlightPython`, which also tags calls as `.py-call` and assigned names as `.py-var`).
 * Speed for big files: highlighted lines are cached (`hlCache`), drawn files are kept as detached
   elements (`srcDom`, the 8 most recent) and swapped back in, the biggest files of a request are drawn
@@ -239,8 +239,15 @@ viewer:
   every frame but the last becomes a card in `#side-stack`; the live viewer is `#side-layer`.
 * Cards are read-only copies drawn by `fillStackCard` (cached per file in `cardDom`). Each newer viewer
   covers its caller up to the caller's line numbers (`placeStack` measures them) and opens one path bar
-  lower (`ty`); the live viewer's path bar is `#stack-path`. The header (`.side-head`) stays on the
-  original viewer and keeps its file.
+  lower (`ty(k) = k * bar`, bar ≤ 24px). Every card has a path bar (`.stack-head`) and so does the live
+  viewer (`#stack-path`, always shown, stacked or not; hidden only in part view). The header
+  (`.side-head`) stays on the original viewer and shows no file path (path bars have it); its `#side-file`
+  slot is only filled in part view ("Sent to Claude…"), where the path bar is hidden, and cleared on leaving it.
+* Path bars come from `pathHTML(file, line, node, active)`: `file:line`, the function, and on the right
+  the steps that ran that line (`fileSeq`), with `active` highlighted. Long lists are cut to
+  `PATH_STEPS_MAX` (400) around the active step with a "N steps" note. `paintPath()` fills `#stack-path`
+  on every `paintStack` and scrolls the active step into view; clicking a step calls `goStep`. Card
+  path bars show the caller's step at the call and aren't clickable.
 * Nothing under your eyes moves: `noteLive` records where the live view shows each line
   (`liveScroll`); a new card is anchored so the same line sits at the same screen position; on step out,
   `side.keepY` + `applyKeepY` put the caller's code where its card had it.
@@ -261,8 +268,26 @@ viewer:
 The walkthrough (`/walkthrough`) is written by Claude as sections per call node with lines that point at
 code lines. `walkPlan(d)` maps each walkthrough line to the step it ran as. The player (`walkPlay` state,
 `tickWalk` every 100 ms) moves through `walkStops()`: per walkthrough line with the code panel closed;
-per code line in execution order with it open, including return stops (`rid`) so play comes back to the
-calling line like Next does. `syncWalkToCode` moves the code panel.
+per code line in execution order with it open. With it open, `walkStops` also adds:
+
+* **return stops** (`rid` like `"34>38:0"`, from `returnStops`), so play comes back to the calling line
+  like Next does;
+* **repeated calls** (`rid` like `"dup:<node>:<i>"`, `alt.seq`): Claude often writes one section for a
+  function that ran several times, so the other calls of a described function (same `fn` + `file`, no
+  section of their own) get a stop per code line, attached to the matching line of the described call.
+
+`walkStopAt` identifies a stop by walkthrough key, sub-line and `rid`; `goWalkStop` shows it
+(`syncWalkToCode` for ordinary stops, `goRetStop` / `goStep` for the others). `stepWalk(delta, over)`
+handles ↑ / ↓; with `over` (Ctrl/⌘) it skips stops inside calls made from the current function's
+line and the return stops back to it (step over). `playWalkFrom(d, key, paused)` starts the player; the
+start buttons pass `paused = !walkAuto` (the Autoplay toggle, `toggleWalkAuto`), so with Autoplay off
+they only move to the line and wait.
+
+The play bar (`#walk-bar`, `walkBarHTML` / `paintWalkBar`) is `position: sticky` in `#tab-body`.
+`syncWalkStuck()` (on `#detail` scroll and every `paintWalkBar`) adds `.stuck` once it sits at the pane's
+top; `.stuck` widens it over the tab body's 20px side padding (negative margins, matching extra
+padding so the buttons don't move) and squares the corners, with a short CSS transition. It also toggles `.wide` on `.walk`, which does the same
+to the top-level `.walk-sec` cards.
 
 ## Working on it
 

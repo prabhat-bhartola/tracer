@@ -810,6 +810,12 @@ body.ctrl-down .side-body .src-line .code { cursor: pointer; }
 
 /* walkthrough player: play bar (stays in view), the line being read, and a play button on each line */
 .walk-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); font-size: 12.5px; }
+/* stuck at the top: grow over the tab body's side padding to the pane's full width, square corners */
+.walk-bar { transition: margin .18s ease, border-radius .18s ease, padding .18s ease; }
+.walk-bar.stuck { margin-left: -20px; margin-right: -20px; padding-left: 30px; padding-right: 30px; border-radius: 0; border-left-color: transparent; border-right-color: transparent; border-top-color: transparent; }
+/* ...and so do the walkthrough's top-level section cards (text stays where it was) */
+.walk > .walk-sec { transition: margin .18s ease, border-radius .18s ease, padding .18s ease; }
+.walk.wide > .walk-sec { margin-left: -20px; margin-right: -20px; padding-left: 32px; padding-right: 32px; border-radius: 0; border-left-color: transparent; border-right-color: transparent; }
 .walk-btn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; }
 .walk-btn.icon { padding: 3px 6px; }
 .walk-btn svg { width: 13px; height: 13px; }
@@ -954,8 +960,8 @@ body.top-collapsed:not(.side-open) .detail-head { padding-right: 34px; }
 /* stacked calls: no caller strips under the header; each newer viewer has its own path bar on top and covers
    its caller up to the caller's line numbers. Only the top viewer is see-through. */
 .stack-head { height: 24px; }
-.stack-path { display: none; }
-.side.stacked .stack-path { display: flex; background: var(--panel); }
+.stack-path { display: flex; background: var(--panel); }
+.side.showing-part .stack-path { display: none; }
 .stack-head .stack-fn { color: var(--muted); }
 .side.stacked .side-layer { border-radius: 0 0 var(--r) 0; }
 .stack-card { border-radius: 0; box-shadow: -6px 0 16px rgba(0,0,0,.35); opacity: 1; }
@@ -979,3 +985,13 @@ body.top-collapsed:not(.side-open) .detail-head { padding-right: 34px; }
 .ln .call-ic svg { display: block; }
 /* what on this line takes the next step to another file: the call, or the return */
 mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit; border-radius: 3px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent); padding: 0 1px; margin: 0 -1px; }
+
+/* path bar: the line's steps on the right, scrolling sideways when there are many; the current one highlighted */
+.stack-head .path-file { flex: 0 1 auto; min-width: 60px; overflow: hidden; text-overflow: ellipsis; }
+.stack-head .stack-fn { flex: none; }
+.path-steps { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 1px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.path-steps::-webkit-scrollbar { display: none; }
+.path-steps > * { flex: none; }
+.path-steps > :first-child { margin-left: auto; }  /* right-aligned, yet every step can still be scrolled to */
+.path-steps .sq-more { margin: 0 6px 0 0; }
+.stack-card .path-steps { pointer-events: none; }
