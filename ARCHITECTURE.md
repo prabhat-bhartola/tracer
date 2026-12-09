@@ -189,7 +189,17 @@ No framework and no build: `app.js` is one IIFE. Global state lives in two objec
 Routing is the URL hash (`#/requests/<id>/<tab>`). New traces arrive over SSE and are prepended to the
 list. UI preferences are saved in `localStorage` under `tracer.*` (`sideW`, `treeW`, `treeOpen`, `listW`,
 `listCollapsed`, `topCollapsed`, `valsOpen`, `valsW`, `askH`, `sqlH`, `sqlAuto`, `stackCalls`,
-`comments`, `walkSpeed`, `walkOpenCode`, `walkAuto`, `chatParts`).
+`comments`, `walkSpeed`, `walkOpenCode`, `walkAuto`, `chatParts`, `valsOthers`, `session`).
+
+**Continue where you left off**: `saveSession()` runs on `pagehide` and when the tab is hidden and writes
+`tracer.session` for the open request only: the code panel (`open`, `full`, `file`, `line`, `seq`, a return
+stop `ret`, its scroll), whether the SQL panel is open, the Claude panel (`mode`, `key`, the draft) and the
+walkthrough position (`key`, `sub`, `rid`), plus the details' scroll. `boot` awaits `select(id)` and then
+`restoreSession(id)` (only when the snapshot is for that request): `openSide` at the step (stacked callers
+come back by themselves), `goStop` for a return stop, `closeSide` / `setSideFull`, the SQL panel, the
+walkthrough stop (paused, via `walkStops` + `goWalkStop`), `openChat` / `openAsk` with the draft, and last
+the scroll positions (after the tab's content has loaded; it re-marks the walkthrough line in case the
+walkthrough was redrawn meanwhile).
 
 The top bar's full-screen button (`#full-screen`, next to `#top-collapse`) calls
 `document.documentElement.requestFullscreen()` / `exitFullscreen()`; `paintFs` swaps its icon on

@@ -4115,12 +4115,80 @@
 
   setInterval(() => document.querySelectorAll("[data-ts]").forEach((el) => (el.textContent = ago(+el.dataset.ts))), 15000);
 
+  // ---------------------------------------------------------------- continue where you left off
+  // When the page is left (refresh, close, tab hidden), save where you were on the open request: the code
+  // panel (open, full width, file, line, step, scroll), the SQL panel, the Claude panel (and what you were
+  // typing), the walkthrough line, and the scroll of the details. A reload of the same request restores it,
+  // with the walkthrough paused on its line. Only the last request is kept (localStorage tracer.session).
+  function saveSession() {
+    const d = state.detail;
+    if (!d || state.view === "endpoints") return;
+    const snap = { reqId: d.id, scroll: $("#detail").scrollTop };
+    if (side.reqId === d.id && side.file && !side.part) {
+      snap.side = { open: codeOpen(), full: document.body.classList.contains("side-full"), file: side.file, line: side.line,
+        seq: side.seq || null, ret: side.ret ? { after: side.ret.after, k: side.ret.k } : null, top: $("#side-body").scrollTop };
+    }
+    if (sqlp.open) snap.sql = { auto: sqlp.auto };
+    if (ask.reqId === d.id && !$("#ask").classList.contains("hidden")) snap.ask = { mode: ask.mode, key: ask.key, draft: $("#ask-input").value };
+    if (walkPlay && walkPlay.reqId === d.id) snap.walk = { key: walkPlay.key, sub: walkPlay.sub || 0, rid: walkPlay.rid || null };
+    try { localStorage.setItem("tracer.session", JSON.stringify(snap)); } catch { /* storage full or off */ }
+  }
+  window.addEventListener("pagehide", saveSession);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveSession(); });
+  const frame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  async function waitFor(test, ms = 6000) {
+    for (const t0 = Date.now(); Date.now() - t0 < ms; await new Promise((r) => setTimeout(r, 50))) if (test()) return true;
+    return false;
+  }
+  async function restoreSession(id) {
+    let snap = null;
+    try { snap = JSON.parse(localStorage.getItem("tracer.session") || "null"); } catch { snap = null; }
+    const d = state.detail;
+    if (!snap || snap.reqId !== id || !d || d.id !== id) return;
+    // the code panel, at its step (stacked callers come back with it)
+    const sv = snap.side;
+    if (sv?.file) {
+      side.trace = d;
+      const st = sv.seq && sideIdx()?.steps[sv.seq];
+      await openSide(id, sv.file, sv.line || 1, st ? { seq: sv.seq, node: st.node } : {});
+      if (sv.ret && st) goStop(sv.ret.after, sv.ret.k);
+      if (!sv.open) closeSide();
+      else if (sv.full) setSideFull(true);
+    }
+    if (snap.sql && sv?.open) { sqlp.open = true; sqlp.auto = !!snap.sql.auto; syncSqlPanel(); }
+    // the walkthrough line, paused
+    if (snap.walk && state.tab === "walk" && await waitFor(() => $("#walk-bar") && state.detail?.id === id)) {
+      walkPlay = { reqId: id, key: null, sub: 0, playing: false, left: 0, rid: null };  // no line yet, so the move marks it
+      const stops = walkStops();
+      const x = stops.find((s) => s.key === snap.walk.key && s.sub === snap.walk.sub && (s.rid || null) === snap.walk.rid)
+        || stops.find((s) => s.key === snap.walk.key);
+      if (x) goWalkStop(x); else goWalkKey(snap.walk.key, snap.walk.sub);
+      paintWalkBar();
+    }
+    // the Claude panel and what you were typing
+    if (snap.ask) {
+      if (snap.ask.mode === "line" && snap.ask.key) { if (await waitFor(() => state.walk[id])) openAsk(d, snap.ask.key); }
+      else openChat(d);
+      if (!$("#ask").classList.contains("hidden") && snap.ask.draft) { $("#ask-input").value = snap.ask.draft; fitInput(); }
+    }
+    // scroll positions last, after everything above (and the tab's content) has laid out
+    await waitFor(() => $("#tab-body") && !$("#tab-body .spinner"), 4000);
+    await frame(); await frame();
+    if (walkPlay?.reqId === id && state.tab === "walk") markWalkItem(false);  // the walkthrough may have been redrawn meanwhile
+    if (sv?.open && sv.top != null) $("#side-body").scrollTop = sv.top;
+    if (snap.scroll) { $("#detail").scrollTop = snap.scroll; syncWalkStuck(); }
+  }
+
   (async function boot() {
     await loadStatus();
     const [, view, id, tab] = location.hash.split("/");
     await loadRequests();
     connectEvents();
     if (view === "endpoints") setView("endpoints");
-    else if (view === "requests" && id) { state.tab = tab || "overview"; select(id, { keepTab: true }); }
+    else if (view === "requests" && id) {
+      state.tab = tab || "overview";
+      await select(id, { keepTab: true });
+      restoreSession(id).catch(() => { /* a stale snapshot: start as usual */ });
+    }
   })();
 })();
