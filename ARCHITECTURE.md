@@ -206,22 +206,29 @@ The top bar's full-screen button (`#full-screen`, next to `#top-collapse`) calls
 `fullscreenchange`, it's hidden when `document.fullscreenEnabled` is false, and a refusal shows a toast.
 
 Right-Shift shortcuts (`rightShiftKeys`): capturing `keydown`/`keyup` listeners track whether `ShiftRight` is
-held (`held`); with it held, `e.code` `Quote` / `Semicolon` / `Backslash` / `BracketLeft` / `Period` / `Comma` / `BracketRight` click the existing
+held (`held`); with it held, `e.code` `Quote` / `BracketLeft` / `BracketRight` / `Comma` / `Period` / `Backslash` click the existing
 controls: the values toggle (opening the code panel first via `#side-tab` if it's closed, and turning
-values on), `#side-tab` / `#side-close`, `#full-screen`, `#walk-play-view` (only when it's on screen and enabled, else a toast), `#ask-tab` / `#ask-close`,
-`#sql-tab` / `#sqlp-close` (opening the code panel first and waiting for `#sql-tab`), `#list-expand` /
-`#list-collapse`. A hit calls `stopImmediatePropagation`, so Right Shift + `,` / `.` don't also reach the
+values on), `#list-expand` / `#list-collapse`, `#side-tab` / `#side-close`, `#ask-tab` / `#ask-close`,
+`#sql-tab` / `#sqlp-close` (opening the code panel first and waiting for `#sql-tab`), `#full-screen`. A hit calls `stopImmediatePropagation`, so Right Shift + `,` / `.` don't also reach the
 walkthrough's speed keys (which, being later capturing listeners on `document`, now answer left Shift only). Codes, not keys,
 so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored, and so is anything
-while focus is in an input, textarea, select or contenteditable, except `Period` in `#ask-input` (so the
+while focus is in an input, textarea, select or contenteditable, except `Comma` in `#ask-input` (so the
 shortcut can close the Claude panel it opened and focused). Pressing `ShiftRight` (not a repeat) starts a
 500ms timer that shows `#keys-pop` (built from the same `KEYS` table, plus a fixed "Moving around" list of the keys handled elsewhere: step over and Shift + arrows; `MOD_KEY` shows ⌘ on a Mac); any other key, a shortcut included,
 cancels the timer so it never shows after a shortcut. Using a shortcut, releasing Shift or window `blur`
 hides it.
 
-Shift + arrows: a separate capturing `keydown` listener `scrollBy`s `#side-body` (the live view) by three
-`.src-line` heights for ↑ / ↓ and four sideways for ← / →, while `#side` is open and focus isn't in a text
-field or on a grip (`role="separator"`). The walkthrough's ↑ / ↓ handler ignores Shift, so they don't clash.
+Shift + arrows: `SCROLL_PANES` lists the panels they can scroll (`walk` = `#detail`, `code` = `#side-body`,
+`vals` = `#side-vals`, `claude` = `#ask-body`, `sql` = `#sqlp-body`), each with `open()` and `show()`.
+`scrollPane()` is the chosen one (`scrollTarget`, `tracer.scrollTarget`) if open, else the code viewer, else
+the first open one. A capturing `keydown` listener (Shift held, no Ctrl/Alt/Meta, focus not in a text field or
+on a grip) `scrollBy`s it: three lines for ↑ / ↓ (code: `.src-line` height; others 20px), four sideways; it
+records each element's first position per Shift press in `scrolledFrom`, and Shift `keyup` (no Shift left) or
+window `blur` puts them back at once (`scrollBack`; a smooth scroll gets cut short in `#detail`). Right
+Shift + / (`Slash`, `nextScrollPane`) moves to the next open pane; Right Shift + 1–5 (`Digit1`…; these are
+`KEYS` rows without a label, listed under "Moving around") call `pickScrollPane`, which runs `show()` (walk: the Walkthrough tab; claude: also blurs
+the text box so the arrows scroll) and waits for it to open. `flashPane` outlines the pick
+(`.scroll-pick`). The walkthrough's ↑ / ↓ handler ignores Shift, so they don't clash.
 
 ### Sections of app.js (search for the comment banners `// ----`)
 
@@ -307,7 +314,8 @@ viewer:
   after the new code is laid out); leaving draws a temporary `.stack-leave` copy (`leaveCard`) and fades it
   out. Only the top viewer is translucent: its 95% opacity sits on its parts (the children of `#side-layer`
   and of `.side-main`, except `#side-vals`), with the layer itself opaque and transparent and the parts
-  that have no background of their own given `--panel`, so the values column's text stays solid.
+  that have no background of their own given `--panel`, so the values column's text stays solid. `.vals-grip`
+  (absolute, over the code along the column's left edge) stays transparent, or it would show as a strip.
 
 ### Other code-panel parts
 
@@ -330,7 +338,10 @@ viewer:
   walkthrough plays, `renderStepVals` shows the step's values. `syncWalkToCode` sets `side.stepVals` even
   while the column is closed, and `renderVals` switches it to `side.seq` (the code panel's current step)
   when they differ unless a name was picked (`pickedVar`: `side.vals` set and no `stepVals`); `markSide`
-  re-renders on a new step while it's open. So opening the column always shows the current step. Its "Other variables at this point"
+  re-renders on a new step while it's open. So opening the column always shows the current step.
+  "Other variables at this point" fetch each variable's full history (`/var`, cached in `side.valCache`)
+  and show the value it had before the line (`setsBefore`: 1 for an argument plus earlier sets) as a
+  collapsed `valHTML` tree; the short description only when nothing was recorded. Its "Other variables at this point"
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
   capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
   `::before` glass layer (70% `--vals-bg`, black in both themes; the light theme gives `.side-vals` the dark theme's colour variables so its text reads on black) is `--glass-h` tall: the content's

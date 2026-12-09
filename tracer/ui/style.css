@@ -1085,3 +1085,6 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .side.stacked .vals-grip:not(:hover):not(:focus-visible) { background: transparent; }
 .keys-pop-sub { margin-top: 10px; }
 .keys-pop-keys { min-width: 190px; }
+/* the panel Shift + arrows now scrolls: a short outline when it's picked */
+.scroll-pick { animation: scroll-pick 1s ease-out; }
+@keyframes scroll-pick { 0%, 55% { outline: 2px solid var(--accent); outline-offset: -2px; } 100% { outline: 2px solid transparent; outline-offset: -2px; } }

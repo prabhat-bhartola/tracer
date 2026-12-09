@@ -1430,8 +1430,21 @@
       return `<details class="val-set" open><summary>${label}</summary><div class="vt">${valHTML(full || { t: "", v: String(short) }, null, 0)}</div></details>`;
     }));
     if (side.stepVals !== sv) return;
+    // every other variable's value just before this line ran: the full recorded value (as a tree, nothing cut
+    // off) when values were recorded, else the short description
     const others = [...before].filter(([n]) => !changed.some(([c]) => c === n) && n !== "return");
-    list.innerHTML += rows.join("") + (others.length ? `<details class="val-set vals-others"${othersOpen ? " open" : ""}><summary>Other variables at this point (${others.length})</summary><div class="vt">${others.map(([n, v]) => `<div class="row"><span class="k">${esc(n)}</span>: <span class="sv">${esc(String(v))}</span></div>`).join("")}</div></details>` : "");
+    const setsBefore = (name) => (name in (node.args || {}) ? 1 : 0) + lines.slice(0, Math.min(k, lines.length)).filter((l) => l[1] && name in l[1]).length;
+    const otherRows = await Promise.all(others.map(async ([name, short]) => {
+      let full = null;
+      if (node.has_values && name !== "raised") {
+        const key = `${side.reqId}|${node.id}|${name}`;
+        try { const hist = side.valCache[key] || (side.valCache[key] = (await api(`/api/requests/${side.reqId}/var?` + qs({ node: node.id, name }))).history); full = hist[setsBefore(name) - 1]?.value || null; }
+        catch { full = null; }
+      }
+      return valHTML(full || { t: "", v: String(short) }, name, 2);  // collapsed: one line each until opened
+    }));
+    if (side.stepVals !== sv) return;
+    list.innerHTML += rows.join("") + (others.length ? `<details class="val-set vals-others"${othersOpen ? " open" : ""}><summary>Other variables at this point (${others.length})</summary><div class="vt">${otherRows.join("")}</div></details>` : "");
   }
 
   // A captured value as an expandable tree. Scalars: {t, v}; lists: {t, n, c, more}; dicts/objects: {t, n, e, more, pk}.
@@ -1852,7 +1865,7 @@
   // Right Shift + a key toggles a part of the page (left Shift does nothing, so typing stays normal).
   // Holding Right Shift for half a second shows a card listing them; it closes when Shift is let go or a
   // shortcut is used. A shortcut used before it shows stops it showing.
-  // Ignored while typing in a text field, where Shift + these keys type " : | { } < >, except Right Shift + . in
+  // Ignored while typing in a text field, where Shift + these keys type " { } < > |, except Right Shift + , in
   // the Claude box, which closes the Claude panel.
   (function rightShiftKeys() {
     const sideHidden = () => $("#side").classList.contains("hidden");
@@ -1862,39 +1875,39 @@
         if (sideHidden()) { $("#side-tab").click(); if (!$("#side").classList.contains("vals-open")) $("#side-vals-toggle").click(); }
         else $("#side-vals-toggle").click();
       }],
-      ["Semicolon", ";", "Open / close the code viewer", () => (sideHidden() ? $("#side-tab") : $("#side-close")).click()],
-      ["Backslash", "\\", "Full screen on / off", () => $("#full-screen").click()],
-      ["BracketLeft", "[", "Play the walkthrough from the endpoint", () => {
-        const b = $("#walk-play-view");
-        if (b && !b.disabled && b.offsetParent) b.click();
-        else toast(b ? "Play from endpoint isn't available for this request." : "Open a request's Walkthrough tab to play from the endpoint.");
-      }],
-      ["Period", ".", "Open / close the Claude panel", () => {
+      ["BracketLeft", "[", "Show / hide the request list", () => (document.body.classList.contains("list-collapsed") ? $("#list-expand") : $("#list-collapse")).click()],
+      ["BracketRight", "]", "Open / close the code viewer", () => (sideHidden() ? $("#side-tab") : $("#side-close")).click()],
+      ["Comma", ",", "Open / close the Claude panel", () => {
         if (!$("#ask").classList.contains("hidden")) $("#ask-close").click();
         else if (state.detail) $("#ask-tab").click();
         else toast("Open a request to chat with Claude about it.");
       }],
-      ["Comma", ",", "Open / close the SQL panel", async () => {
+      ["Period", ".", "Open / close the SQL panel", async () => {
         if (!$("#sqlp").classList.contains("hidden")) { $("#sqlp-close").click(); return; }
         if (sideHidden()) $("#side-tab").click();
         for (let i = 0; i < 40 && $("#sql-tab").classList.contains("hidden") && $("#sqlp").classList.contains("hidden"); i++) await new Promise((r) => setTimeout(r, 50));
         if (!$("#sql-tab").classList.contains("hidden")) $("#sql-tab").click();
         else if ($("#sqlp").classList.contains("hidden")) toast("Open a line in the code viewer to see its SQL.");
       }],
-      ["BracketRight", "]", "Show / hide the request list", () => (document.body.classList.contains("list-collapsed") ? $("#list-expand") : $("#list-collapse")).click()],
+      ["Backslash", "\\", "Full screen on / off", () => $("#full-screen").click()],
+      // pick what Shift + arrows scroll (opening it if needed); listed under "Moving around"
+      ...["walk", "code", "vals", "claude", "sql"].map((id, i) => ["Digit" + (i + 1), String(i + 1), null, () => pickScrollPane(id)]),
+      ["Slash", "/", null, () => nextScrollPane()],
     ];
     const pop = document.createElement("div");
     pop.id = "keys-pop";
     pop.className = "keys-pop hidden";
     pop.setAttribute("role", "dialog");
     pop.setAttribute("aria-label", "Keyboard shortcuts");
-    pop.innerHTML = `<div class="keys-pop-title">Shortcuts</div>` + KEYS.map(([, k, label]) =>
+    pop.innerHTML = `<div class="keys-pop-title">Shortcuts</div>` + KEYS.filter(([, , label]) => label).map(([, k, label]) =>
       `<div class="keys-pop-row"><span class="keys-pop-keys"><kbd>Right Shift</kbd> + <kbd>${esc(k)}</kbd></span><span>${esc(label)}</span></div>`).join("") +
       // other keys, listed for reference (handled elsewhere: the walkthrough's step over, Shift + arrows)
       `<div class="keys-pop-title keys-pop-sub">Moving around</div>` + [
         [`<kbd>${MOD_KEY}</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd>`, "Step over calls and loops (walkthrough)"],
         [`<kbd>${MOD_KEY}</kbd> + click Prev / Next`, "Step over calls and loops (code panel)"],
-        [`<kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd>`, "Scroll the code viewer"],
+        [`<kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd>`, "Scroll the chosen panel (code viewer at first); goes back when you let go of Shift"],
+        [`<kbd>Right Shift</kbd> + <kbd>/</kbd>`, "Choose the next open panel for Shift + arrows"],
+        [`<kbd>Right Shift</kbd> + <kbd>1</kbd>–<kbd>5</kbd>`, "Choose (and open): 1 walkthrough · 2 code · 3 debugger · 4 Claude · 5 SQL"],
       ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("");
     document.body.append(pop);
     let held = false, timer = 0;
@@ -1910,9 +1923,9 @@
       clearTimeout(timer); timer = 0; // another key while holding: don't pop the card up later
       if (!held || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
       const hit = KEYS.find(([code]) => code === e.code);
-      // In a text box only Right Shift + . works, from the Claude box, so it can close the panel it opened
-      // (type > there with left Shift); elsewhere the keys type as usual.
-      if (!hit || (typing() && !(e.code === "Period" && document.activeElement === $("#ask-input")))) return;
+      // In a text box only Right Shift + , works, from the Claude box, so it can close the panel it opened
+      // (type < there with left Shift); elsewhere the keys type as usual.
+      if (!hit || (typing() && !(e.code === "Comma" && document.activeElement === $("#ask-input")))) return;
       e.preventDefault();
       e.stopImmediatePropagation();  // Right Shift + , / . aren't the walkthrough's speed keys (left Shift + < / > are)
       if (!e.repeat) hit[3]();
@@ -1922,17 +1935,81 @@
     addEventListener("blur", () => { held = false; close(); });
   })();
 
-  // Shift + arrow keys scroll the code viewer (the live view, the one in front when calls are stacked):
-  // ↑ / ↓ three lines at a time, ← / → sideways; hold to keep scrolling. Either Shift; not while typing.
+  // ---------------------------------------------------------------- Shift + arrows: scroll a chosen panel
+  // Shift + arrow keys scroll one open panel: the code viewer by default (the live view, the one in front when
+  // calls are stacked), or the one you pick: Right Shift + / goes to the next open panel, Right Shift + 1–5 picks
+  // one (opening it if needed). The pick is remembered. Letting go of Shift scrolls everything you moved back
+  // to where it was, so it's a quick look around. Either Shift; not while typing.
+  const sideIsHidden = () => $("#side").classList.contains("hidden");
+  const waitUntil = async (ok, ms = 2000) => { for (let t = 0; t < ms && !ok(); t += 50) await new Promise((r) => setTimeout(r, 50)); return ok(); };
+  const SCROLL_PANES = [
+    { id: "walk", label: "the walkthrough (request details)", el: () => $("#detail"), box: () => $("#detail"),
+      open: () => !!state.detail && state.view === "requests" && !!$("#detail"),
+      show: () => { if (state.detail && state.tab !== "walk") document.querySelector('.tabs button[data-tab="walk"]')?.click(); } },
+    { id: "code", label: "the code viewer", el: () => $("#side-body"), box: () => $(".side-code"),
+      open: () => !sideIsHidden(), show: () => { if (sideIsHidden()) $("#side-tab").click(); } },
+    { id: "vals", label: "the debugger (values)", el: () => $("#side-vals"), box: () => $("#side-vals"),
+      open: () => !sideIsHidden() && $("#side").classList.contains("vals-open") && !side.part,
+      show: async () => { if (sideIsHidden()) { $("#side-tab").click(); await waitUntil(() => !sideIsHidden()); } if (!$("#side").classList.contains("vals-open")) $("#side-vals-toggle").click(); } },
+    { id: "claude", label: "the Claude panel", el: () => $("#ask-body"), box: () => $("#ask"),
+      open: () => !$("#ask").classList.contains("hidden"),
+      show: () => { if ($("#ask").classList.contains("hidden") && state.detail) $("#ask-tab").click(); document.activeElement?.blur(); } },
+    { id: "sql", label: "the SQL panel", el: () => $("#sqlp-body"), box: () => $("#sqlp"),
+      open: () => !$("#sqlp").classList.contains("hidden"),
+      show: async () => {
+        if (sideIsHidden()) $("#side-tab").click();
+        await waitUntil(() => !$("#sql-tab").classList.contains("hidden") || !$("#sqlp").classList.contains("hidden"));
+        if ($("#sqlp").classList.contains("hidden") && !$("#sql-tab").classList.contains("hidden")) $("#sql-tab").click();
+      } },
+  ];
+  let scrollTarget = localStorage.getItem("tracer.scrollTarget") || "code";
+  function scrollPane() {
+    const want = SCROLL_PANES.find((p) => p.id === scrollTarget);
+    if (want?.open()) return want;
+    return SCROLL_PANES[1].open() ? SCROLL_PANES[1] : SCROLL_PANES.find((p) => p.open()) || null;
+  }
+  // the picked panel gets a short outline so you can see which one the arrows move
+  function flashPane(p) {
+    const b = p.box();
+    if (!b) return;
+    b.classList.remove("scroll-pick"); void b.offsetWidth; b.classList.add("scroll-pick");
+    clearTimeout(b._pickT); b._pickT = setTimeout(() => b.classList.remove("scroll-pick"), 1000);
+  }
+  function setScrollTarget(p) { scrollTarget = p.id; localStorage.setItem("tracer.scrollTarget", p.id); flashPane(p); }
+  // Right Shift + /: the next open panel
+  function nextScrollPane() {
+    const open = SCROLL_PANES.filter((p) => p.open());
+    if (!open.length) { toast("Nothing open to scroll."); return; }
+    setScrollTarget(open[(open.indexOf(scrollPane()) + 1) % open.length]);
+  }
+  async function pickScrollPane(id) {
+    const p = SCROLL_PANES.find((x) => x.id === id);
+    if (!p.open() || id === "walk" || id === "claude") await p.show();
+    if (!(await waitUntil(() => p.open()))) { toast(id === "sql" ? "Open a line in the code viewer to see its SQL." : "Open a request first."); return; }
+    setScrollTarget(p);
+  }
+  const typingNow = () => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.getAttribute("role") === "separator"); };
+  const scrolledFrom = new Map();  // panel element -> where it was when this Shift press started moving it
   addEventListener("keydown", (e) => {
+    if (!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typingNow()) return;
     const dir = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
-    if (!dir || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || $("#side").classList.contains("hidden")) return;
-    const a = document.activeElement;
-    if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.getAttribute("role") === "separator")) return;
-    const body = $("#side-body"), lh = body.querySelector(".src-line")?.offsetHeight || 19;
+    const p = dir && scrollPane();
+    if (!p) return;
+    const el = p.el();
+    if (!el) return;
     e.preventDefault();
-    body.scrollBy(dir[0] * lh * 4, dir[1] * lh * 3);
+    if (!scrolledFrom.has(el)) scrolledFrom.set(el, { top: el.scrollTop, left: el.scrollLeft });
+    const lh = p.id === "code" ? (el.querySelector(".src-line")?.offsetHeight || 19) : 20;
+    el.scrollBy(dir[0] * lh * 4, dir[1] * lh * 3);
   }, true);
+  // Shift let go: back to where each panel was, at once (a smooth scroll gets cut short in the request
+  // details, whose own scroll handling adjusts it)
+  const scrollBack = () => {
+    for (const [el, at] of scrolledFrom) if (el.isConnected) el.scrollTo({ top: at.top, left: at.left, behavior: "auto" });
+    scrolledFrom.clear();
+  };
+  addEventListener("keyup", (e) => { if (e.key === "Shift" && !e.shiftKey) scrollBack(); }, true);
+  addEventListener("blur", scrollBack);
 
   // Small Python highlighter for the side panel; returns one HTML string per line.
   const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self cls".split(" "));
@@ -3295,7 +3372,7 @@
       <button type="button" id="walk-auto" class="walk-btn icon${walkAuto ? " on" : ""}" aria-pressed="${walkAuto}" title="${walkAutoTitle()}" aria-label="Autoplay">${ICONS.loop}</button>
       <button type="button" id="walk-stop" class="walk-btn icon" title="Stop" aria-label="Stop"${on ? "" : " disabled"}>${ICONS.stop}</button>
       <label class="walk-speed" title="Reading speed">Speed <input type="range" id="walk-speed" min="0.5" max="3" step="0.25" value="${walkSpeed}"> <span id="walk-speed-out">${walkSpeed}×</span></label>
-      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Left Shift+&lt; / &gt; slower / faster (Right Shift + , / . open the SQL and Claude panels) · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ step over: skip the functions a line calls and whole loops"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
+      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Left Shift+&lt; / &gt; slower / faster (Right Shift + , / . open the Claude and SQL panels) · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ step over: skip the functions a line calls and whole loops"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
       <span class="walk-pos" id="walk-pos">${on ? walkPosText() : ""}</span>
     </div>`;
   }
