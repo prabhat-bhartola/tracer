@@ -117,7 +117,11 @@ capped (`MAX_BODY`), and values are size-limited.
 `serve()` builds an `App` and a `ThreadingHTTPServer`. `App` holds:
 
 * `store` (SQLite), `explainer`, the AI classes (`Summarizer`, `TableSummarizer`, `Walkthroughs`,
-  `CodeComments`, `Asks`, `Chats`).
+  `CodeComments`, `LineComments`, `Asks`, `Chats`).
+* `LineComments` (ai.py): `_line_context` finds, with `ast`, the function a line is in (or a window around
+  it), the statement it starts or belongs to and the blocks (loops, ifs, with, try) around it;
+  `_line_comment_input` sends that, the endpoint and the values recorded around it (from the call of the
+  current step, `_line_node`) with `LINE_COMMENT_PROMPT`. Only files `resolve_file` allows.
 * `hub`: publishes server-sent events to every open UI (`/api/events`).
 * `agents`: connected backends (project root, databases).
 * Background workers: one for automatic EXPLAIN of each new request's queries, one for automatic
@@ -133,13 +137,13 @@ then SSE `request` to the UIs, then the EXPLAIN and summary queues.
 | `requests` | One row per trace: summary columns for the list plus the whole payload as JSON. |
 | `var_values` | Full variable values, split out of the payload (read per variable by `/var`). |
 | `explains`, `plan_cache`, `table_stats` | EXPLAIN plans per query, per SQL template, and table sizes. |
-| `ai_summaries` | Everything Claude wrote, keyed by content (e.g. `fn2:` + hash of a function's source, `cmt1:` for comments), so it's reused until the code changes. |
+| `ai_summaries` | Everything Claude wrote, keyed by content (e.g. `fn2:` + hash of a function's source, `cmt1:` for comments, `lcmt1:` for a line comment: hash of the file, the code around the line and its offset), so it's reused until the code changes. `lcmtidx:<file>` indexes a file's line comments; a hidden one keeps its text with `hidden: true`. |
 | `models` | Django models per app (for table summaries and the Tables tab). |
 | `asks`, `chats`, `chat_parts` | Questions about lines and whole-request chats. |
 
 ### API routes
 
-All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (comments, chat, ask) and `/open` need the header `X-Tracer: 1`, so another web page can't trigger them.
+All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (comments, line comments, chat, ask) and `/open` need the header `X-Tracer: 1`, so another web page can't trigger them.
 
 | Route | Purpose |
 |---|---|
@@ -154,6 +158,7 @@ All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (c
 | `/requests/<id>/tree` | The project's file list for the explorer. |
 | `/requests/<id>/definition`, `/var`, `/open` | Go to definition; a variable's full values; open in VS Code. |
 | `/requests/<id>/ai`, `/walkthrough`, `/comments?file=`, `/table-summaries` | AI: function breakdown, walkthrough, code comments, table summaries (GET = cached, POST = write). |
+| `/requests/<id>/line-comments?file=` | Comments on single lines: GET = the file's saved ones; POST `{file, line, seq}` writes one (or reuses it), `{file, line, hide: true}` hides one. |
 | `/requests/<id>/ask`, `/chat`, `/chat/part` | Questions about a line; whole-request chat and what each context part sends. |
 | `/requests/<id>/export.json`, `/export.md` | Exports. |
 
@@ -186,6 +191,10 @@ list. UI preferences are saved in `localStorage` under `tracer.*` (`sideW`, `tre
 `listCollapsed`, `topCollapsed`, `valsOpen`, `valsW`, `askH`, `sqlH`, `sqlAuto`, `stackCalls`,
 `comments`, `walkSpeed`, `walkOpenCode`, `walkAuto`, `chatParts`).
 
+The top bar's full-screen button (`#full-screen`, next to `#top-collapse`) calls
+`document.documentElement.requestFullscreen()` / `exitFullscreen()`; `paintFs` swaps its icon on
+`fullscreenchange`, it's hidden when `document.fullscreenEnabled` is false, and a refusal shows a toast.
+
 ### Sections of app.js (search for the comment banners `// ----`)
 
 utils · file links · side panel (source viewer) · code comments · SQL panel · stacked calls · highlight
@@ -199,7 +208,8 @@ endpoints view · top-level wiring.
 
 `traceIndex(d)` walks the call tree once (cached on the trace as `d._idx`) and returns:
 `parents` (node id → parent node), `steps[n] = {node, line}`, `fileSeq` (file → line → steps that ran
-it), `callsFrom` (file → line → calls made from that line), `total`. Nearly every code-panel feature
+it), `callsFrom` (file → line → calls made from that line), `returnsFrom` (file → line → calls whose last
+step was that line, i.e. where they returned), `total`. Nearly every code-panel feature
 reads from it; `sideIdx()` returns it for the panel's request.
 
 ### Code panel: drawing a file
@@ -208,14 +218,24 @@ reads from it; `sideIdx()` returns it for the panel's request.
 (`renderSideFile`), then `markSide()` marks the current step and refreshes everything that depends on it.
 
 * `buildSrc` makes one `.src` element with a `.src-line` row per line: line number (`.ln`, with the
-  rounded call arrow `callIcon` / `CALL_ICON` on lines in `callsFrom`), step cell (`.seq-cell`), highlighted code
+  rounded call arrow `callIcon` / `CALL_ICON` on lines in `callsFrom` and the reverse arrow `retIcon` /
+  `RET_ICON` on lines in `returnsFrom`, both from `lineIcons`; `lnPad(file)` gives the gutter 14px more in
+  files where a line has both, used by `lnWidth` and `lnColPx`), step cell (`.seq-cell`), highlighted code
   (`highlightPython`, which also tags calls as `.py-call` and assigned names as `.py-var`).
 * Speed for big files: highlighted lines are cached (`hlCache`), drawn files are kept as detached
   elements (`srcDom`, the 8 most recent) and swapped back in, the biggest files of a request are drawn
   ahead of time when the browser is idle (`prefetchSources`), rows use `content-visibility: auto` (every
   row is exactly one line tall, so off-screen rows keep exact space without being laid out), and step
   cells are written for the whole file once, then only for the lines that change (`markSide`,
-  `fitSeqColumn(cells)`). A loader (`sideLoading`) shows while a file is fetched or first drawn.
+  `fitSeqColumn(cells)`). Files drawn ahead get their step cells filled and the column fitted ahead too
+  (`prepSeqCells`, measured in a hidden box inside `#side-body`), so showing one only marks the current
+  step. A loader (`sideLoading`) shows while a file is fetched or first drawn.
+* Next call pre-warm: after every step `markSide` calls `warmNextCall()`. If `nextPos()` is a step in a
+  function the current one calls, it fetches and draws that function's file into `srcDom` (with
+  `prepSeqCells`) and, with Stack calls on, draws the current file as the caller card it will become
+  (`cardSrc`, the drawing part of `fillStackCard`, cached in `cardDom` under the same key the push will use).
+  All of it runs in `requestIdleCallback` and is dropped if you've moved on (`warmKey`). What's left
+  when you step in is the browser laying out the new code (about 30 ms per pass for a 4,000-line file).
 * `markJump` boxes (`mark.jump`) what on the current line takes the next step to another file: the
   call (`callNames`: a method's name, a class name for `__init__`), the first call on the line when the
   callee is reached through a library, or `return`.
@@ -237,13 +257,17 @@ viewer:
 
 * `callChain()` is the chain of calls from the endpoint's code (`viewNode`) to the current step;
   every frame but the last becomes a card in `#side-stack`; the live viewer is `#side-layer`.
-* Cards are read-only copies drawn by `fillStackCard` (cached per file in `cardDom`). Each newer viewer
+* Cards are read-only copies placed by `fillStackCard`, drawn by `cardSrc` (cached per file in `cardDom`). Each newer viewer
   covers its caller up to the caller's line numbers (`placeStack` measures them) and opens one path bar
   lower (`ty(k) = k * bar`, bar ≤ 24px). Every card has a path bar (`.stack-head`) and so does the live
   viewer (`#stack-path`, always shown, stacked or not; hidden only in part view). The header
   (`.side-head`) stays on the original viewer and shows no file path (path bars have it); its `#side-file`
   slot is only filled in part view ("Sent to Claude…"), where the path bar is hidden, and cleared on leaving it.
-* Path bars come from `pathHTML(file, line, node, active)`: `file:line`, the function, and on the right
+* Path bars (`.stack-head`, `.stack-path`) are black with a radial glow at the top left (end of style.css;
+  45% of the bar's width and 200% of its height, so it shows on a 24px bar). Its colours come from
+  `--a1/--a2/--a3`, set by one of ten classes `aur-0` … `aur-9` per stack level (`aurClass(level)`, repeating
+  after 10): card i gets `aur-i`, the live bar `#stack-path` gets the level it's at (`frames.length`), and
+  `leaveCard` copies the live bar's class. Each palette keeps white text at 7:1 contrast or more. Their content comes from `pathHTML(file, line, node, active)`: `file:line`, the function, and on the right
   the steps that ran that line (`fileSeq`), with `active` highlighted. Long lists are cut to
   `PATH_STEPS_MAX` (400) around the active step with a "N steps" note. `paintPath()` fills `#stack-path`
   on every `paintStack` and scrolls the active step into view; clicking a step calls `goStep`. Card
@@ -258,9 +282,18 @@ viewer:
 ### Other code-panel parts
 
 * **SQL panel** (`syncSqlPanel`, `lineQueries`): the queries the current line ran; Auto SQL opens it.
-* **Values column** (`renderVals`, `/var`): every value a variable had in that call.
+* **Values column** (`renderVals`, `/var`): every value a variable had in that call; while the
+  walkthrough plays, `renderStepVals` shows the step's values. Its "Other variables at this point"
+  `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
+  capturing `toggle` listener. Over the code it's 45% solid, lighter in the dark theme (`--vals-bg`).
 * **Comments** (`paintComments`, `insertCommentRows`, `/comments`): Claude's comments as extra rows
-  without line numbers; cards insert the same rows so lines align.
+  without line numbers; cards insert the same rows so lines align. `commentsFor(key)` merges what to show
+  above each line: the Comments toggle's comments, then line comments (`{t, line}`, with a ✕
+  `[data-lc-hide]`), then `{t, busy}` placeholders; `cmtRowHTML` draws each.
+* **Line comments** (`lineCmts`, `lineBusy`, `/line-comments`): one shared `.lc-btn` is moved to the end of
+  the hovered line's `.code` (mouseover on `#side-body`); clicking it posts `{file, line, seq}`
+  (`writeLineComment`), a busy row shows until the answer comes. Loaded per file in `openSide`
+  (`loadLineComments`) and shown regardless of the Comments toggle.
 * **Explorer** (`revealInTree`, `/tree`): read-only project tree following the viewer.
 
 ### Walkthrough and its player
@@ -283,11 +316,15 @@ line and the return stops back to it (step over). `playWalkFrom(d, key, paused)`
 start buttons pass `paused = !walkAuto` (the Autoplay toggle, `toggleWalkAuto`), so with Autoplay off
 they only move to the line and wait.
 
-The play bar (`#walk-bar`, `walkBarHTML` / `paintWalkBar`) is `position: sticky` in `#tab-body`.
-`syncWalkStuck()` (on `#detail` scroll and every `paintWalkBar`) adds `.stuck` once it sits at the pane's
-top; `.stuck` widens it over the tab body's 20px side padding (negative margins, matching extra
-padding so the buttons don't move) and squares the corners, with a short CSS transition. It also toggles `.wide` on `.walk`, which does the same
-to the top-level `.walk-sec` cards.
+The play bar (`#walk-bar`, `walkBarHTML` / `paintWalkBar`) is `position: sticky` in `#tab-body`, with
+`top` set to the tabs' height (`tabsH()`) so it sticks just below the sticky tabs. `syncWalkStuck()` (on
+`#detail` scroll and every `paintWalkBar`) adds `.stuck` once it sits there; `.stuck` widens it over the tab
+body's 20px side padding (negative margins) and squares the corners, with a short CSS transition. It also
+toggles `.wide` on `.walk`, which does the same to the top-level `.walk-sec` cards (their padding stays, so
+the text gets the extra width). `scrollWalkTo(el)` scrolls only `#detail` to centre the playing line in the
+space below the tabs and the bar (`scrollIntoView` would also scroll the page around it); while the bar is
+`.stuck` it never scrolls above the bar's stick point (from `.walk`'s top minus the bar's height and margin),
+so the bar stays pinned.
 
 ## Working on it
 

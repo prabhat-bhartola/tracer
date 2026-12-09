@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .checks import findings
 from .definition import NotFoundHere, find_definition
-from .ai import AIError, Asks, Chats, CodeComments, Summarizer, TableSummarizer, Walkthroughs, endpoint_key, endpoint_summary_stale, _parse, _route
+from .ai import AIError, Asks, Chats, CodeComments, LineComments, Summarizer, TableSummarizer, Walkthroughs, endpoint_key, endpoint_summary_stale, _parse, _route
 from .analysis import analyze_request, operation, tables_in  # noqa: F401
 from .explain import ExplainError, Explainer
 from .markdown import endpoint_markdown
@@ -58,6 +58,7 @@ class App:
         self.table_summaries = TableSummarizer(self.store, self.summarizer._call)
         self.walkthroughs = Walkthroughs(self.store, self.summarizer._call)
         self.comments = CodeComments(self.store, self.summarizer._call)
+        self.line_comments = LineComments(self.store, self.summarizer._call)
         self.asks = Asks(self.store, self.summarizer._call)
         self.chats = Chats(self.store, self.summarizer._call, self._chat_summaries)
         self.tables_queued = set()
@@ -563,6 +564,23 @@ def make_handler(app):
                     return self._send(200, app.comments.generate(data, file))
                 except AIError as exc:
                     return self._send(200, {**app.comments.cached(data, file), "error": str(exc)})
+            m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/line-comments", path)
+            if m and method in ("GET", "POST"):
+                _, data = app.load(m.group(1))
+                if method == "GET":
+                    return self._send(200, app.line_comments.cached(data, qs.get("file") or ""))
+                # Uses the Claude plan (and writes), so only the Tracer UI may call it.
+                if self.headers.get("X-Tracer") != "1":
+                    raise NotFound("missing X-Tracer header")
+                body = self._json_body()
+                file, line = str(body.get("file") or ""), int(body.get("line") or 0)
+                app.resolve_file(m.group(1), file)  # only files the code viewer may show
+                if body.get("hide"):
+                    return self._send(200, app.line_comments.hide(data, file, line))
+                try:
+                    return self._send(200, app.line_comments.write(data, file, line, int(body.get("seq") or 0) or None))
+                except AIError as exc:
+                    return self._send(200, {**app.line_comments.cached(data, file), "error": str(exc)})
             m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/chat/part", path)
             if m and method == "GET":
                 name, data = app.load(m.group(1))

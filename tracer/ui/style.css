@@ -812,10 +812,10 @@ body.ctrl-down .side-body .src-line .code { cursor: pointer; }
 .walk-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--panel) 88%, transparent); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); font-size: 12.5px; }
 /* stuck at the top: grow over the tab body's side padding to the pane's full width, square corners */
 .walk-bar { transition: margin .18s ease, border-radius .18s ease, padding .18s ease; }
-.walk-bar.stuck { margin-left: -20px; margin-right: -20px; padding-left: 30px; padding-right: 30px; border-radius: 0; border-left-color: transparent; border-right-color: transparent; border-top-color: transparent; }
-/* ...and so do the walkthrough's top-level section cards (text stays where it was) */
+.walk-bar.stuck { margin-left: -20px; margin-right: -20px; border-radius: 0; border-left-color: transparent; border-right-color: transparent; border-top-color: transparent; }
+/* ...and so do the walkthrough's top-level section cards; their text uses the extra width */
 .walk > .walk-sec { transition: margin .18s ease, border-radius .18s ease, padding .18s ease; }
-.walk.wide > .walk-sec { margin-left: -20px; margin-right: -20px; padding-left: 32px; padding-right: 32px; border-radius: 0; border-left-color: transparent; border-right-color: transparent; }
+.walk.wide > .walk-sec { margin-left: -20px; margin-right: -20px; border-radius: 0; border-left-color: transparent; border-right-color: transparent; }
 .walk-btn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; }
 .walk-btn.icon { padding: 3px 6px; }
 .walk-btn svg { width: 13px; height: 13px; }
@@ -995,3 +995,50 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .path-steps > :first-child { margin-left: auto; }  /* right-aligned, yet every step can still be scrolled to */
 .path-steps .sq-more { margin: 0 6px 0 0; }
 .stack-card .path-steps { pointer-events: none; }
+
+/* full-screen button in the top bar, next to the hide-top-bar ✕ */
+.top-fs { display: inline-flex; align-items: center; justify-content: center; height: 22px; }
+.top-fs svg { width: 13px; height: 13px; }
+.top-fs[aria-pressed="true"] { color: var(--accent); }
+.top-fs + .top-toggle { margin-left: 4px; }
+
+/* variables panel over the code: more see-through (45%), and in the dark theme a lighter grey than the
+   near-black panel colour */
+.side-main { --vals-bg: var(--panel-2); }
+@media (prefers-color-scheme: dark) { .side-main { --vals-bg: color-mix(in srgb, var(--panel-2) 82%, var(--text)); } }
+.side-main .side-vals { background: color-mix(in srgb, var(--vals-bg) 45%, transparent); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
+.side-main .vals-head { background: color-mix(in srgb, var(--vals-bg) 62%, transparent); }
+/* the reverse arrow on lines a call returned from (next to the call arrow when a line has both) */
+.ln .ret-ic { float: left; display: inline-flex; align-items: center; height: 1.55em; margin-left: 4px; color: var(--muted); opacity: .9; }
+.ln .ret-ic svg { display: block; }
+
+/* comment on one line: the icon at the end of the hovered line, and its comment above the line */
+.lc-btn { display: inline-flex; vertical-align: -2px; margin-left: 12px; padding: 1px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); opacity: .75; cursor: pointer; user-select: none; }
+.lc-btn svg { width: 13px; height: 13px; }
+.lc-btn:hover { opacity: 1; color: var(--accent); background: var(--accent-soft); }
+.src-cmt.lc .code { color: color-mix(in srgb, var(--accent) 60%, var(--muted)); }
+.src-cmt.lc.busy .code { color: var(--muted); }
+.lc-hide { margin-left: 8px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font: 11px var(--sans); font-style: normal; cursor: pointer; opacity: 0; user-select: none; }
+.src-cmt.lc:hover .lc-hide, .lc-hide:focus-visible { opacity: 1; }
+.lc-hide:hover { color: var(--text); background: var(--accent-soft); }
+.stack-card .lc-hide { display: none; }
+
+/* every code viewer's path bar (the live one and each stacked one): a glow from the top left (colours per
+   stack level, below), intensity 100%, on black. The bar is only 24px tall, so the glow
+   reaches 45% of its width and twice its height (it fades over the whole bar instead of its top corner). */
+.stack-head, .stack-path {
+  background: radial-gradient(45% 200% at 0% 0%, rgb(var(--a1) / .45) 0%, rgb(var(--a2) / .28) 38%, rgb(var(--a3) / .14) 70%, transparent 100%), #000;
+}
+/* a different glow per stack level (the bottom viewer is aur-0, the next aur-1, …, repeating after 10).
+   Same shape and strength, only the colours change; at these strengths on black, the white text keeps
+   a contrast of at least 7:1 on all of them. */
+.aur-0 { --a1: 38 170 240;  --a2: 96 165 250;  --a3: 167 139 250; } /* Arctic: sky blue, azure, lavender */
+.aur-1 { --a1: 239 68 68;   --a2: 249 115 22;  --a3: 234 179 8; }   /* Ember: red, orange, gold */
+.aur-2 { --a1: 168 85 247;  --a2: 217 70 239;  --a3: 236 72 153; }  /* Violet: violet, magenta, pink */
+.aur-3 { --a1: 16 185 129;  --a2: 132 204 22;  --a3: 234 179 8; }   /* Meadow: emerald, lime, gold */
+.aur-4 { --a1: 59 130 246;  --a2: 14 165 233;  --a3: 45 212 191; }  /* Ocean: blue, sky, teal */
+.aur-5 { --a1: 249 115 22;  --a2: 236 72 153;  --a3: 147 51 234; }  /* Sunset: orange, pink, purple */
+.aur-6 { --a1: 99 102 241;  --a2: 139 92 246;  --a3: 59 130 246; }  /* Royal: indigo, violet, blue */
+.aur-7 { --a1: 244 63 94;   --a2: 251 113 133; --a3: 245 158 11; }  /* Coral: rose, salmon, amber */
+.aur-8 { --a1: 6 182 212;   --a2: 16 185 129;  --a3: 132 204 22; }  /* Lagoon: cyan, emerald, lime */
+.aur-9 { --a1: 217 70 239;  --a2: 99 102 241;  --a3: 34 211 238; }  /* Nebula: magenta, indigo, cyan */

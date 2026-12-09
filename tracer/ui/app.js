@@ -81,6 +81,8 @@
     play: svg('<path d="M5 3.5v9l7-4.5z" fill="currentColor"/>'),
     pause: svg('<path d="M5.5 3.5v9M10.5 3.5v9" stroke-width="2"/>'),
     stop: svg('<rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/>'),
+    fullscreen: svg('<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>'),
+    unfullscreen: svg('<path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"/>'),
     loop: svg('<path d="M2.8 7a5 5 0 0 1 8.7-2.9L13 5.6M13 2.6v3h-3M13.2 9a5 5 0 0 1-8.7 2.9L3 10.4M3 13.4v-3h3"/>'),
     trash: svg('<path d="M2.5 4.5h11M6.5 4.5V3h3v1.5M4 4.5l.7 8.5h6.6l.7-8.5M6.8 7v4M9.2 7v4"/>'),
     autoplay: svg('<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6.5 5.6v4.8L10.4 8z" fill="currentColor"/>'),
@@ -163,7 +165,7 @@
   function traceIndex(d) {
     if (!d) return null;
     if (d._idx) return d._idx;
-    const parents = new Map(), steps = [], fileSeq = new Map(), callsFrom = new Map();
+    const parents = new Map(), steps = [], fileSeq = new Map(), callsFrom = new Map(), returnsFrom = new Map();
     (function walk(n, parent) {
       for (const c of n.children || []) {
         parents.set(c.id, parent);
@@ -173,6 +175,15 @@
           if (!m) fileSeq.set(c.file, (m = new Map()));
           if (!m.has(line)) m.set(line, []);
           m.get(line).push(sq);
+        }
+        // the line each call returned from: its last step (a call that never ran a line has none)
+        let last = null;
+        for (const e of c.seq || []) if (!last || e[1] > last[1]) last = e;
+        if (last) {
+          let m = returnsFrom.get(c.file);
+          if (!m) returnsFrom.set(c.file, (m = new Map()));
+          if (!m.has(last[0])) m.set(last[0], []);
+          m.get(last[0]).push(c);
         }
         if (parent && c.call_line != null) {
           let m = callsFrom.get(parent.file);
@@ -184,7 +195,7 @@
       }
     })(d.calls || { children: [] }, null);
     for (const m of fileSeq.values()) for (const list of m.values()) list.sort((a, b) => a - b);
-    return (d._idx = { parents, steps, fileSeq, callsFrom, total: steps.length ? steps.length - 1 : 0 });
+    return (d._idx = { parents, steps, fileSeq, callsFrom, returnsFrom, total: steps.length ? steps.length - 1 : 0 });
   }
 
   // Names in the calling line that refer to a call: "get" for OnboardingSubscription.get, and the class
@@ -235,6 +246,7 @@
     prefetchSources(reqId);
     paintCommentsBtn();
     if (showComments && !cmts[key]) loadComments(reqId, file);
+    if (!lineCmts[key]) loadLineComments(reqId, file);
     markSide();
     requestAnimationFrame(() => { const at = side.seq ? stepLine() : line; if (applyKeepY(at)) return; const el = document.getElementById("src-" + at); if (el) el.scrollIntoView({ block: "center" }); });
   }
@@ -258,6 +270,7 @@
       const k = big.shift();
       if (!k || side.reqId !== reqId) return;
       if (!srcDom.has(k) && $("#side-body").dataset.key !== k) srcDom.set(k, buildSrc(k));
+      prepSeqCells(srcDom.get(k), k.slice(k.indexOf("|") + 1));
       idle(next);
     };
     idle(next);
@@ -288,7 +301,20 @@
     markPicked();
   }
   // Line-number column: room for the numbers and, before them, the arrow on lines that call a function.
-  const lnWidth = (count) => `calc(${String(count).length}ch + 28px)`;
+  // A line that both calls and returns (e.g. `return f(x)`) has both arrows, so its file gets 14px more.
+  const lnPad = (file) => {
+    const idx = sideIdx(), c = idx?.callsFrom.get(file), r = idx?.returnsFrom.get(file);
+    if (c && r) for (const l of r.keys()) if (c.has(l)) return 42;
+    return 28;
+  };
+  const lnWidth = (count, file) => `calc(${String(count).length}ch + ${lnPad(file)}px)`;
+  // the reverse arrow, on lines a call went back out from (its last line), to the line that called it
+  const RET_ICON = '<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h5a2.75 2.75 0 0 1 0 5.5H3.5"/><path d="M5 6.8 3.2 8.5 5 10.2"/></svg>';
+  function retIcon(list) {
+    const fns = [...new Set((list || []).map((c) => shortFn(c.fn)))];
+    return `<span class="ret-ic" title="${esc(fns.slice(0, 4).join(", "))}${fns.length > 4 ? ", …" : ""} returned from here, back to the line that called it">${RET_ICON}</span>`;
+  }
+  const lineIcons = (calls, rets, n) => (calls.has(n) ? callIcon(calls.get(n)) : "") + (rets.has(n) ? retIcon(rets.get(n)) : "");
   const CALL_ICON = '<svg viewBox="0 0 12 12" width="11" height="11" style="transform:scaleX(-1)" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h5a2.75 2.75 0 0 1 0 5.5H3.5"/><path d="M5 6.8 3.2 8.5 5 10.2"/></svg>';
   function callIcon(list) {
     const fns = [...new Set((list || []).map((c) => shortFn(c.fn)))];
@@ -299,15 +325,34 @@
     const seqs = idx && idx.fileSeq.get(file);
     const ran = seqs ? Object.fromEntries([...seqs].map(([l, list]) => [l, list.length])) : (src.ran || {});
     const calls = (idx && idx.callsFrom.get(file)) || new Map();
+    const rets = (idx && idx.returnsFrom.get(file)) || new Map();
     const names = new Map([...calls].map(([l, list]) => [l, new Set(list.flatMap(callNames))]));
     const lines = highlighted(key, "live", () => highlightPython(src.text, /\.py$/.test(file), names, fileVarNames(file)));
     const digits = String(idx ? idx.total : 0).length;
     const box = document.createElement("div");
-    box.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:${lnWidth(lines.length)}">${lines.map((h, i) => {
+    box.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:${lnWidth(lines.length, file)}">${lines.map((h, i) => {
       const n = i + 1;
-      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${calls.has(n) ? callIcon(calls.get(n)) : ""}${n}</span><span class="seq-cell"></span><span class="code">${h || " "}</span></div>`;
+      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${lineIcons(calls, rets, n)}${n}</span><span class="seq-cell"></span><span class="code">${h || " "}</span></div>`;
     }).join("")}</div>`;
     return box.firstElementChild;
+  }
+  // Fill a drawn (not shown) file's step numbers and fit their column ahead of time, while the browser is
+  // idle, so showing it only has to mark the current step. Measured in a hidden box as wide as the code view.
+  function prepSeqCells(el, file) {
+    const seqs = sideIdx()?.fileSeq.get(file), body = $("#side-body");
+    if (!seqs || !el || el.isConnected || el.dataset.seqs === side.reqId) return;
+    for (const [line, list] of seqs) { const cell = el.children[line - 1]?.querySelector(".seq-cell"); if (cell) cell.innerHTML = seqCellHTML(list, null); }
+    el.dataset.seqs = side.reqId;
+    el.dataset.active = "";
+    const box = document.createElement("div");
+    box.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;left:0;top:0;width:${body.clientWidth}px;height:0;overflow:hidden`;
+    box.appendChild(el);
+    body.appendChild(box);
+    el.style.setProperty("--seq-w", "0px");
+    let w = 0;
+    el.querySelectorAll(".seq-cell:not(:empty)").forEach((c) => { w = Math.max(w, c.scrollWidth); });
+    el.style.setProperty("--seq-w", Math.ceil(w + 8) + "px");
+    el.remove(); box.remove();
   }
   // A loader over the code panel while a file is fetched or drawn; the code under it stays in view.
   function sideLoading(on) {
@@ -365,6 +410,12 @@
   };
   new ResizeObserver(() => { const b = $("#side-body"); b.style.setProperty("--cmt-w", b.clientWidth + "px"); }).observe($("#side-body"));
   // Comment rows above their lines; rowAt(n) gives line n's row. Shared by the code view and caller cards.
+  // Each entry is a comment's text, or { t, line } for a comment on one line you asked for (with ✕ to hide
+  // it), or { t, busy } while Claude writes one.
+  const cmtRowHTML = (c, indent) => {
+    const o = typeof c === "string" ? { t: c } : c;
+    return `<div class="src-cmt${o.line ? " lc" : ""}${o.busy ? " lc busy" : ""}"><span class="ln"></span><span class="seq-cell"></span><span class="code" style="--ind:${indent}ch"><span class="cmt-text">${o.busy ? '<span class="spinner-inline"></span>' : '<span class="cmt-mark">#</span>'} ${esc(o.t)}${o.line ? `<button type="button" class="lc-hide" data-lc-hide="${o.line}" title="Hide this comment (ask again with the comment icon at the end of the line)" aria-label="Hide this comment">✕</button>` : ""}</span></span></div>`;
+  };
   function insertCommentRows(want, rowAt) {
     for (const [ln, texts] of Object.entries(want)) {
       let row = rowAt(+ln);
@@ -374,15 +425,14 @@
         for (let n = +ln - 1, up = rowAt(n); up && /^\s*@/.test(up.querySelector(".code").textContent); up = rowAt(--n)) row = up;
       }
       const indent = (row.querySelector(".code").textContent.match(/^[ \t]*/)[0]).replace(/\t/g, "    ").length;
-      row.insertAdjacentHTML("beforebegin", texts.map((t) =>
-        `<div class="src-cmt"><span class="ln"></span><span class="seq-cell"></span><span class="code" style="--ind:${indent}ch"><span class="cmt-text"><span class="cmt-mark">#</span> ${esc(t)}</span></span></div>`).join(""));
+      row.insertAdjacentHTML("beforebegin", texts.map((t) => cmtRowHTML(t, indent)).join(""));
     }
   }
   function paintComments() {
     const body = $("#side-body"), src = body.querySelector(".src");
     if (!src || side.part) return;
     const key = cmtKey(), st = cmts[key], busy = cmtBusy.has(key);
-    const want = showComments && st?.comments ? st.comments : {};
+    const want = commentsFor(key);
     // keep the line at the top of the view where it is while comment rows come and go
     const top0 = body.getBoundingClientRect().top;
     const anchor = [...src.querySelectorAll(".src-line")].find((r) => r.getBoundingClientRect().bottom > top0);
@@ -397,6 +447,73 @@
     }
     if (anchor && y0 != null) body.scrollTop += anchor.getBoundingClientRect().top - y0;
   }
+
+  // ---- comments on one line: the comment icon at the end of a line (on hover) asks Claude about that line
+  // (with the block it's in and the recorded values) and shows the answer above it. Saved, and shown
+  // whether or not the Comments toggle is on.
+  const lineCmts = {};       // "reqId|file" -> { line: text }
+  const lineBusy = new Map(); // "reqId|file" -> Set of lines being written
+  // What to show above each line: the Comments toggle's comments, then line comments. null when none (cards).
+  function commentsFor(key, orNull) {
+    const st = cmts[key], out = {};
+    if (showComments && st?.comments) for (const [l, ts] of Object.entries(st.comments)) out[l] = [...ts];
+    for (const [l, t] of Object.entries(lineCmts[key] || {})) (out[l] ||= []).push({ t, line: +l });
+    for (const l of lineBusy.get(key) || []) (out[l] ||= []).push({ t: "Claude is writing a comment for this line…", busy: true });
+    return orNull && !Object.keys(out).length ? null : out;
+  }
+  async function loadLineComments(reqId, file) {
+    try { lineCmts[reqId + "|" + file] = (await api(`/api/requests/${reqId}/line-comments?` + qs({ file }))).comments || {}; } catch { return; }
+    if (side.reqId === reqId && side.file === file && Object.keys(lineCmts[reqId + "|" + file]).length) paintComments();
+  }
+  async function postLineComment(reqId, file, body) {
+    const key = reqId + "|" + file;
+    const r = await api(`/api/requests/${reqId}/line-comments`, { method: "POST", headers: { "X-Tracer": "1", "Content-Type": "application/json" }, body: JSON.stringify({ file, ...body }) });
+    lineCmts[key] = r.comments || {};
+    if (r.error) throw new Error(r.error);
+  }
+  async function writeLineComment(reqId, file, line, seq) {
+    const key = reqId + "|" + file;
+    if (!lineBusy.has(key)) lineBusy.set(key, new Set());
+    if (lineBusy.get(key).has(line)) return;
+    lineBusy.get(key).add(line);
+    if (side.reqId === reqId && side.file === file) paintComments();
+    try { await postLineComment(reqId, file, { line, seq }); }
+    catch (e) { toast("Couldn't write a comment for this line: " + e.message, true); }
+    lineBusy.get(key).delete(line);
+    if (side.reqId === reqId && side.file === file) paintComments();
+  }
+  const lcBtn = document.createElement("button");
+  lcBtn.type = "button";
+  lcBtn.className = "lc-btn";
+  lcBtn.innerHTML = ICONS.comment;
+  lcBtn.title = "Comment on this line: Claude explains it (and the loop or condition it belongs to) above it (counts toward your plan)";
+  lcBtn.setAttribute("aria-label", "Comment on this line");
+  $("#side-body").addEventListener("mouseover", (e) => {
+    const row = e.target.closest(".src-line");
+    const code = row && !side.part && row.querySelector(".code");
+    if (code && lcBtn.parentNode !== code) code.appendChild(lcBtn);
+  });
+  $("#side-body").addEventListener("mouseleave", () => lcBtn.remove());
+  lcBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+  lcBtn.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const row = lcBtn.closest(".src-line");
+    if (!row || side.part) return;
+    lcBtn.remove();
+    const line = +row.dataset.line;
+    if (lineCmts[side.reqId + "|" + side.file]?.[line]) { toast("This line already has a comment, shown above it."); return; }
+    const cur = sideIdx()?.steps[side.seq];
+    writeLineComment(side.reqId, side.file, line, cur && cur.node.file === side.file ? side.seq : null);
+  });
+  $("#side-body").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-lc-hide]");
+    if (!b) return;
+    e.preventDefault(); e.stopPropagation();
+    const reqId = side.reqId, file = side.file;
+    try { await postLineComment(reqId, file, { line: +b.dataset.lcHide, hide: true }); }
+    catch (err) { toast("Couldn't hide the comment: " + err.message, true); return; }
+    if (side.reqId === reqId && side.file === file) paintComments();
+  });
 
   // Update the step markers: sequence numbers on every line that ran, the current step, the target line.
   // When the next step is in another file, mark what on this line takes it there: the call (a class name for
@@ -487,6 +604,7 @@
       : `<span class="ran-swatch"></span> ${ranCount} line${ranCount === 1 ? "" : "s"} ran (recorded before step numbers were added; call the endpoint again to get them)`;
     syncSqlPanel();
     paintStack();
+    warmNextCall();
   }
 
   // ---------------------------------------------------------------- SQL panel (bottom of the code panel)
@@ -631,6 +749,7 @@
       cw: b.clientWidth, seqw: seqW(b) });  // comment wrap width, step column width
   };
   $("#side-body").addEventListener("scroll", noteLive, { passive: true });
+  const aurClass = (level) => "aur-" + (level % 10);
   function paintStack() {
     const el = $("#side"), box = $("#side-stack");
     const chain = stackCalls && !side.part && !el.classList.contains("hidden") ? callChain() : [];
@@ -657,6 +776,8 @@
     const prev = side.chain || [], left = keys.length < cards.length && keep === keys.length ? prev[prev.length - 1] : null;
     side.chain = chain;
     if (left) leaveCard(left, el.style.getPropertyValue("--stack-x"), el.style.getPropertyValue("--stack-y"));
+    // each stack level's path bar has its own glow colours (aur-0 … aur-9, repeating); the live bar takes its level's
+    $("#stack-path").className = "stack-path stack-head " + aurClass(frames.length);
     paintPath();
     if (!frames.length) {
       el.classList.remove("stacked");
@@ -681,7 +802,7 @@
       // every viewer has its path bar on top: file, line, function and the line's steps (the call's one marked)
       let at = null;
       for (const [, q] of f.seq || []) if (callee.call_seq != null && q <= callee.call_seq) at = q;
-      card.innerHTML = `<div class="stack-head">${pathHTML(f.file, callee.call_line, f, at)}</div><div class="stack-body"></div>`;
+      card.innerHTML = `<div class="stack-head ${aurClass(i)}">${pathHTML(f.file, callee.call_line, f, at)}</div><div class="stack-body"></div>`;
       box.appendChild(card);
       // the card for the function you just stepped out of keeps your scroll position; others centre the call
       fillStackCard(card, f, callee, was.get(String(f.id)) || (pushed && i === frames.length - 1 ? liveScroll.get(side.reqId + "|" + f.file) : null));
@@ -758,7 +879,7 @@
       document.body.appendChild(m); chPx = m.getBoundingClientRect().width / 100 || 7.5; m.remove();
     }
     const text = side.cache[side.reqId + "|" + file]?.text, n = text ? text.split("\n").length : 9999;
-    return 3 + String(n).length * chPx + 28;
+    return 3 + String(n).length * chPx + lnPad(file);
   }
   function leaveCard(node, x, y) {
     const at = liveScroll.get(side.reqId + "|" + node.file);
@@ -766,7 +887,7 @@
     const el = document.createElement("div");
     el.className = "stack-leave";
     el.style.left = x || "0px"; el.style.top = y || "0px";
-    el.innerHTML = `<div class="stack-head">${$("#stack-path").innerHTML}</div><div class="stack-body" style="padding-top:${$("#side-note").offsetHeight}px"></div>`;
+    el.innerHTML = `<div class="stack-head ${$("#stack-path").className.match(/aur-\d/)?.[0] || ""}">${$("#stack-path").innerHTML}</div><div class="stack-body" style="padding-top:${$("#side-note").offsetHeight}px"></div>`;
     $("#side-wrap").appendChild(el);
     fillStackCard(el, node, { call_line: at.line }, at);
     if (reduceMotion.matches) { el.remove(); return; }
@@ -774,37 +895,71 @@
     setTimeout(() => el.remove(), 600);
   }
   const cardDom = new Map();  // drawn caller cards, reused when the same file is a caller again
+  // A caller card's code (drawn, or reused from cardDom), with the calling line marked. `live` is where the
+  // live view had the file (its step column and comment width decide which drawing fits).
+  function cardSrc(ck, file, callLine, live) {
+    const steps = !!live?.seqw, want = commentsFor(ck, true);
+    const dk = ck + "|" + (steps ? 1 : 0) + "|" + (want ? JSON.stringify(want).length : 0) + "|" + (live?.cw || 0);
+    let srcEl = cardDom.get(dk);
+    if (srcEl && srcEl.isConnected) srcEl = null;  // shown in another card right now
+    if (srcEl) {
+      srcEl.querySelector(".src-row.call")?.classList.remove("call");
+      srcEl._rows[callLine - 1]?.classList.add("call");
+      return srcEl;
+    }
+    const src = side.cache[ck], ran = sideIdx()?.fileSeq.get(file) || new Map();
+    const lines = highlighted(ck, "card", () => highlightPython(src.text, /\.py$/.test(file), null, null));
+    const calls = sideIdx()?.callsFrom.get(file) || new Map(), rets = sideIdx()?.returnsFrom.get(file) || new Map();
+    const box = document.createElement("div");
+    box.innerHTML = `<div class="src" style="--ln-w:${lnWidth(lines.length, file)}">${lines.map((h, i) => {
+      const list = ran.get(i + 1);
+      return `<div class="src-row${list ? " ran" : ""}${i + 1 === callLine ? " call" : ""}"><span class="ln">${lineIcons(calls, rets, i + 1)}${i + 1}</span><span class="seq-cell">${steps && Array.isArray(list) && list.length ? seqCellHTML(list, null) : ""}</span><span class="code">${h || " "}</span></div>`;
+    }).join("")}</div>`;
+    srcEl = box.firstElementChild;
+    srcEl._rows = [...srcEl.querySelectorAll(".src-row")];
+    srcEl._fresh = true;
+    cardDom.set(dk, srcEl);
+    if (cardDom.size > 8) cardDom.delete(cardDom.keys().next().value);
+    return srcEl;
+  }
+  // Get the next step ready when it goes into a function: while the browser is idle, fetch and draw the
+  // called function's file (with its step numbers) and, with Stack calls on, draw the current file as the
+  // caller card it will become, so stepping in only has to lay them out. Runs after every step (markSide).
+  let warmKey = "";
+  function warmNextCall() {
+    if (side.part || !side.seq) return;
+    const idx = sideIdx(), cur = idx?.steps[side.seq], nx = nextPos();
+    if (!cur || !nx?.node || nx.node === cur.node || idx.parents.get(nx.node.id) !== cur.node) return;
+    const reqId = side.reqId, seq = side.seq, key = reqId + "|" + seq + ">" + nx.node.id;
+    if (warmKey === key) return;
+    warmKey = key;
+    const idle = window.requestIdleCallback || ((f) => setTimeout(f, 50));
+    const still = () => side.reqId === reqId && side.seq === seq && !side.part;
+    idle(async () => {
+      if (!still()) return;
+      const nk = reqId + "|" + nx.node.file, ck = reqId + "|" + cur.node.file;
+      if (!side.cache[nk]) { try { side.cache[nk] = await api(`/api/requests/${reqId}/source?` + qs({ file: nx.node.file })); } catch { return; } }
+      if (!still()) return;
+      if (nk !== ck && !srcDom.has(nk) && $("#side-body").dataset.key !== nk) {
+        srcDom.set(nk, buildSrc(nk));
+        while (srcDom.size > SRC_DOM_MAX) srcDom.delete(srcDom.keys().next().value);
+      }
+      idle(() => { if (still()) prepSeqCells(srcDom.get(nk), nx.node.file); });
+      if (stackCalls) idle(() => { if (still() && side.cache[ck]) { noteLive(); cardSrc(ck, cur.node.file, nx.node.call_line, liveScroll.get(ck)); } });
+    });
+  }
   async function fillStackCard(card, f, callee, at) {
     const reqId = side.reqId, ck = reqId + "|" + f.file;
     if (!side.cache[ck]) {
       try { side.cache[ck] = await api(`/api/requests/${reqId}/source?` + qs({ file: f.file })); } catch { return; }
     }
     if (!card.isConnected) return;
-    const src = side.cache[ck], ran = sideIdx()?.fileSeq.get(f.file) || new Map(), callLine = callee.call_line;
-    const body = card.querySelector(".stack-body");
+    const callLine = callee.call_line, body = card.querySelector(".stack-body");
     // the same columns as the code view (line, step, code), so nothing moves sideways when it becomes the live view
-    const live = at || liveScroll.get(ck), steps = !!live?.seqw;
-    const want = showComments && cmts[ck]?.comments ? cmts[ck].comments : null;
-    const dk = ck + "|" + (steps ? 1 : 0) + "|" + (want ? JSON.stringify(want).length : 0) + "|" + (live?.cw || 0);
-    let srcEl = cardDom.get(dk);
-    if (srcEl && srcEl.isConnected) srcEl = null;  // shown in another card right now
-    if (srcEl) {
-      body.replaceChildren(srcEl);
-      srcEl.querySelector(".src-row.call")?.classList.remove("call");
-      srcEl._rows[callLine - 1]?.classList.add("call");
-    } else {
-      const lines = highlighted(ck, "card", () => highlightPython(src.text, /\.py$/.test(f.file), null, null));
-      const calls = sideIdx()?.callsFrom.get(f.file) || new Map();
-      body.innerHTML = `<div class="src" style="--ln-w:${lnWidth(lines.length)}">${lines.map((h, i) => {
-        const list = ran.get(i + 1);
-        return `<div class="src-row${list ? " ran" : ""}${i + 1 === callLine ? " call" : ""}"><span class="ln">${calls.has(i + 1) ? callIcon(calls.get(i + 1)) : ""}${i + 1}</span><span class="seq-cell">${steps && Array.isArray(list) && list.length ? seqCellHTML(list, null) : ""}</span><span class="code">${h || " "}</span></div>`;
-      }).join("")}</div>`;
-      srcEl = body.firstElementChild;
-      srcEl._rows = [...srcEl.querySelectorAll(".src-row")];
-      srcEl._fresh = true;
-      cardDom.set(dk, srcEl);
-      if (cardDom.size > 8) cardDom.delete(cardDom.keys().next().value);
-    }
+    const live = at || liveScroll.get(ck);
+    const want = commentsFor(ck, true);
+    const srcEl = cardSrc(ck, f.file, callLine, live);
+    body.replaceChildren(srcEl);
     const rows = srcEl._rows;
     // comments wrap at the same width as in the code view, so they take the same number of rows
     body.style.setProperty("--cmt-w", (live?.cw || $("#side-body").clientWidth) + "px");
@@ -1220,7 +1375,7 @@
     }));
     if (side.stepVals !== sv) return;
     const others = [...before].filter(([n]) => !changed.some(([c]) => c === n) && n !== "return");
-    list.innerHTML += rows.join("") + (others.length ? `<details class="val-set"><summary>Other variables at this point (${others.length})</summary><div class="vt">${others.map(([n, v]) => `<div class="row"><span class="k">${esc(n)}</span>: <span class="sv">${esc(String(v))}</span></div>`).join("")}</div></details>` : "");
+    list.innerHTML += rows.join("") + (others.length ? `<details class="val-set vals-others"${othersOpen ? " open" : ""}><summary>Other variables at this point (${others.length})</summary><div class="vt">${others.map(([n, v]) => `<div class="row"><span class="k">${esc(n)}</span>: <span class="sv">${esc(String(v))}</span></div>`).join("")}</div></details>` : "");
   }
 
   // A captured value as an expandable tree. Scalars: {t, v}; lists: {t, n, c, more}; dicts/objects: {t, n, e, more, pk}.
@@ -1238,6 +1393,13 @@
     return `<details${depth < 2 ? " open" : ""}><summary>${k}${label}</summary><div>${kids.map(([kk, y]) => valHTML(y, kk, depth + 1)).join("") || '<div class="more">empty</div>'}${more}</div></details>`;
   }
 
+  // "Other variables at this point" stays open or closed across steps until you change it (remembered)
+  let othersOpen = localStorage.getItem("tracer.valsOthers") === "1";
+  $("#side-vals").addEventListener("toggle", (e) => {
+    if (!e.target.classList?.contains("vals-others")) return;
+    othersOpen = e.target.open;
+    localStorage.setItem("tracer.valsOthers", othersOpen ? "1" : "0");
+  }, true);
   $("#side-vals").addEventListener("click", (e) => {
     const b = e.target.closest(".goto-line");
     if (!b) return;
@@ -1541,6 +1703,20 @@
     if (localStorage.getItem("tracer.topCollapsed")) setTopCollapsed(true);
     $("#top-collapse").onclick = () => setTopCollapsed(true);
     $("#top-expand").onclick = () => setTopCollapsed(false);
+    // Full screen: the whole page (Fullscreen API); Esc or the button again leaves it
+    const fsBtn = $("#full-screen");
+    const paintFs = () => {
+      const on = !!document.fullscreenElement;
+      fsBtn.innerHTML = on ? ICONS.unfullscreen : ICONS.fullscreen;
+      fsBtn.setAttribute("aria-pressed", on);
+      fsBtn.setAttribute("aria-label", on ? "Leave full screen" : "Full screen");
+      fsBtn.title = on ? "Leave full screen (Esc)" : "Full screen: show the whole page on the full screen (Esc to leave)";
+    };
+    if (!document.fullscreenEnabled) fsBtn.hidden = true;
+    fsBtn.onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen())
+      .catch((e) => toast("Full screen isn't available here: " + e.message));
+    document.addEventListener("fullscreenchange", paintFs);
+    paintFs();
     $("#list-collapse").onclick = () => setCollapsed(true);
     $("#list-expand").onclick = () => setCollapsed(false);
     let drag = false;
@@ -2850,7 +3026,12 @@
         sec.classList.toggle("folded", on);
         const t = sec.querySelector(":scope > .walk-head .walk-toggle");
         t.textContent = on ? "+" : "−"; t.title = on ? "Expand" : "Collapse"; t.setAttribute("aria-expanded", String(!on));
-        if (on && sec.getBoundingClientRect().top < $("#detail").getBoundingClientRect().top) sec.scrollIntoView({ block: "start" });
+        if (on) {  // folding a section whose top is out of view: bring its head back just below the play bar
+          const pane = $("#detail"), bar = $("#walk-bar");
+          const top = pane.getBoundingClientRect().top + pane.clientTop + tabsH() + (bar ? bar.offsetHeight : 0);
+          const y = sec.getBoundingClientRect().top;
+          if (y < top) pane.scrollTop += y - top;
+        }
         return;
       }
       const q = e.target.closest("[data-q]"); if (q) { e.preventDefault(); gotoQuery(+q.dataset.q); }
@@ -2958,10 +3139,14 @@
     return `Line ${i + 1} of ${items.length}` + (subs ? ` · code line ${Math.min(walkPlay.sub, subs.length - 1) + 1} of ${subs.length}` : "");
   }
   // the play bar spreads to the pane's full width once it's stuck at the top (like a sheet opening up)
+  // It sticks just below the tabs (Overview, SQL, …), which stay in view.
+  const tabsH = () => { const t = $("#detail .tabs"); return t ? t.offsetHeight : 0; };
   function syncWalkStuck() {
     const bar = $("#walk-bar"), pane = $("#detail");
     if (!bar || !pane) return;
-    const stuck = pane.scrollTop > 0 && bar.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientTop < 1;
+    const top = tabsH() + "px";
+    if (bar.style.top !== top) bar.style.top = top;
+    const stuck = pane.scrollTop > 0 && bar.getBoundingClientRect().top - pane.getBoundingClientRect().top - pane.clientTop - tabsH() < 1;
     if (stuck !== bar.classList.contains("stuck")) bar.classList.toggle("stuck", stuck);
     const walk = $("#tab-body .walk");  // the walkthrough's section cards spread out with it
     if (walk && stuck !== walk.classList.contains("wide")) walk.classList.toggle("wide", stuck);
@@ -3238,8 +3423,26 @@
       const t = sec.querySelector(":scope > .walk-head .walk-toggle");
       if (t) { t.textContent = "−"; t.title = "Collapse"; t.setAttribute("aria-expanded", "true"); }
     }
-    el.scrollIntoView({ block: "center", behavior: reduceMotion.matches ? "auto" : "smooth" });
+    scrollWalkTo(el);
     if (sync) syncWalkToCode();
+  }
+  // Centre a walkthrough line in the part of the pane below the tabs and the play bar. Only the pane
+  // scrolls (scrollIntoView would also scroll the page around it).
+  function scrollWalkTo(el) {
+    const pane = $("#detail"), bar = $("#walk-bar");
+    if (!pane) return;
+    const p = pane.getBoundingClientRect(), r = el.getBoundingClientRect();
+    const top = p.top + pane.clientTop + tabsH() + (bar ? bar.offsetHeight : 0), bottom = p.top + pane.clientTop + pane.clientHeight;
+    let want = pane.scrollTop + (r.top + r.height / 2) - (top + bottom) / 2;
+    // While the bar is stuck, don't scroll back up past the point where it sticks: a line near the top of
+    // the walkthrough is just highlighted where it is, and the bar stays in place.
+    const walk = $("#tab-body .walk");
+    if (bar?.classList.contains("stuck") && walk) {
+      const natural = walk.getBoundingClientRect().top - bar.offsetHeight - parseFloat(getComputedStyle(bar).marginBottom || 0);
+      const stickAt = pane.scrollTop + natural - (p.top + pane.clientTop + tabsH());
+      want = Math.max(want, Math.ceil(stickAt));
+    }
+    pane.scrollTo({ top: Math.max(0, want), behavior: reduceMotion.matches ? "auto" : "smooth" });
   }
   // The step each walkthrough line ran as, worked out once per walkthrough: within a function, each line
   // takes the first time it ran after the line before it.
