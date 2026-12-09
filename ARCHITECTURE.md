@@ -212,9 +212,13 @@ values on), `#side-tab` / `#side-close`, `#full-screen`, `#walk-play-view` (only
 `#list-collapse`. Codes, not keys,
 so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored, and so is anything
 while focus is in an input, textarea, select or contenteditable. Pressing `ShiftRight` (not a repeat) starts a
-250ms timer that shows `#keys-pop` (built from the same `KEYS` table); any other key, a shortcut included,
+500ms timer that shows `#keys-pop` (built from the same `KEYS` table); any other key, a shortcut included,
 cancels the timer so it never shows after a shortcut. Once shown, shortcuts leave it open; releasing Shift or
 window `blur` hides it.
+
+Shift + arrows: a separate capturing `keydown` listener `scrollBy`s `#side-body` (the live view) by three
+`.src-line` heights for ↑ / ↓ and four sideways for ← / →, while `#side` is open and focus isn't in a text
+field or on a grip (`role="separator"`). The walkthrough's ↑ / ↓ handler ignores Shift, so they don't clash.
 
 ### Sections of app.js (search for the comment banners `// ----`)
 

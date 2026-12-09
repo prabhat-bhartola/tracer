@@ -1751,7 +1751,7 @@
 
   // ---------------------------------------------------------------- right-shift shortcuts
   // Right Shift + a key toggles a part of the page (left Shift does nothing, so typing stays normal).
-  // Holding Right Shift for a quarter of a second shows a card listing them; it stays open while Shift is held (using a
+  // Holding Right Shift for half a second shows a card listing them; it stays open while Shift is held (using a
   // shortcut doesn't close it) and closes when Shift is let go. A shortcut used before it shows stops it showing.
   // Ignored while typing in a text field, where Shift + these keys type " : | }.
   (function rightShiftKeys() {
@@ -1785,7 +1785,7 @@
       if (e.code === "ShiftRight") {
         if (e.repeat || held) return;
         held = true;
-        if (!typing()) timer = setTimeout(() => { timer = 0; pop.classList.remove("hidden"); }, 250);
+        if (!typing()) timer = setTimeout(() => { timer = 0; pop.classList.remove("hidden"); }, 500);
         return;
       }
       clearTimeout(timer); timer = 0; // another key while holding: don't pop the card up later
@@ -1798,6 +1798,18 @@
     addEventListener("keyup", (e) => { if (e.code === "ShiftRight" || e.key === "Shift") { held = false; close(); } }, true);
     addEventListener("blur", () => { held = false; close(); });
   })();
+
+  // Shift + arrow keys scroll the code viewer (the live view, the one in front when calls are stacked):
+  // ↑ / ↓ three lines at a time, ← / → sideways; hold to keep scrolling. Either Shift; not while typing.
+  addEventListener("keydown", (e) => {
+    const dir = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
+    if (!dir || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || $("#side").classList.contains("hidden")) return;
+    const a = document.activeElement;
+    if (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.getAttribute("role") === "separator")) return;
+    const body = $("#side-body"), lh = body.querySelector(".src-line")?.offsetHeight || 19;
+    e.preventDefault();
+    body.scrollBy(dir[0] * lh * 4, dir[1] * lh * 3);
+  }, true);
 
   // Small Python highlighter for the side panel; returns one HTML string per line.
   const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self cls".split(" "));
