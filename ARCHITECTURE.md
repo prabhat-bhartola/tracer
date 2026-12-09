@@ -159,7 +159,7 @@ All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (c
 | `/requests/<id>/definition`, `/var`, `/open` | Go to definition; a variable's full values; open in VS Code. |
 | `/requests/<id>/ai`, `/walkthrough`, `/comments?file=`, `/table-summaries` | AI: function breakdown, walkthrough, code comments, table summaries (GET = cached, POST = write). |
 | `/requests/<id>/line-comments?file=` | Comments on single lines: GET = the file's saved ones; POST `{file, line, seq}` writes one (or reuses it), `{file, line, hide: true}` hides one. |
-| `/requests/<id>/ask`, `/chat`, `/chat/part` | Questions about a line; whole-request chat and what each context part sends. |
+| `/requests/<id>/ask`, `/ask/node`, `/chat`, `/chat/part` | Questions about a line (`/ask/node?file&line&seq`: the recorded call a code viewer line belongs to, read-only); whole-request chat and what each context part sends. |
 | `/requests/<id>/export.json`, `/export.md` | Exports. |
 
 Anything else serves a file from `tracer/ui` (falling back to `index.html`).
@@ -206,12 +206,15 @@ The top bar's full-screen button (`#full-screen`, next to `#top-collapse`) calls
 `fullscreenchange`, it's hidden when `document.fullscreenEnabled` is false, and a refusal shows a toast.
 
 Right-Shift shortcuts (`rightShiftKeys`): capturing `keydown`/`keyup` listeners track whether `ShiftRight` is
-held (`held`); with it held, `e.code` `Quote` / `Semicolon` / `Backslash` / `BracketLeft` / `BracketRight` click the existing
+held (`held`); with it held, `e.code` `Quote` / `Semicolon` / `Backslash` / `BracketLeft` / `Period` / `Comma` / `BracketRight` click the existing
 controls: the values toggle (opening the code panel first via `#side-tab` if it's closed, and turning
-values on), `#side-tab` / `#side-close`, `#full-screen`, `#walk-play-view` (only when it's on screen and enabled, else a toast), `#list-expand` /
-`#list-collapse`. Codes, not keys,
+values on), `#side-tab` / `#side-close`, `#full-screen`, `#walk-play-view` (only when it's on screen and enabled, else a toast), `#ask-tab` / `#ask-close`,
+`#sql-tab` / `#sqlp-close` (opening the code panel first and waiting for `#sql-tab`), `#list-expand` /
+`#list-collapse`. A hit calls `stopImmediatePropagation`, so Right Shift + `,` / `.` don't also reach the
+walkthrough's speed keys (which, being later capturing listeners on `document`, now answer left Shift only). Codes, not keys,
 so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored, and so is anything
-while focus is in an input, textarea, select or contenteditable. Pressing `ShiftRight` (not a repeat) starts a
+while focus is in an input, textarea, select or contenteditable, except `Period` in `#ask-input` (so the
+shortcut can close the Claude panel it opened and focused). Pressing `ShiftRight` (not a repeat) starts a
 500ms timer that shows `#keys-pop` (built from the same `KEYS` table); any other key, a shortcut included,
 cancels the timer so it never shows after a shortcut. Once shown, shortcuts leave it open; releasing Shift or
 window `blur` hides it.
@@ -307,6 +310,10 @@ viewer:
 ### Other code-panel parts
 
 * **SQL panel** (`syncSqlPanel`, `lineQueries`): the queries the current line ran; Auto SQL opens it.
+  ✕ records `sqlp.shut` (`file:line:step`) so Auto SQL doesn't reopen it on that same line straight away
+  (it did, so it couldn't be closed); moving to another line clears it, and `#sql-tab` clears it too.
+  `#sql-tab` is `position: absolute` (`.side .sql-tab`, overriding the fixed `.ask-tab`), so it's centred on
+  the bottom of its positioned parent, the live viewer `#side-layer`, not on the screen.
 * **Values column** (`renderVals`, `/var`): every value a variable had in that call; while the
   walkthrough plays, `renderStepVals` shows the step's values. Its "Other variables at this point"
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
@@ -326,6 +333,12 @@ viewer:
   the hovered line's `.code` (mouseover on `#side-body`); clicking it posts `{file, line, seq}`
   (`writeLineComment`), a busy row shows until the answer comes. Loaded per file in `openSide`
   (`loadLineComments`) and shown regardless of the Comments toggle.
+  A second shared button, `.ask-line-btn` (Claude icon, its SVG set on first hover because `ICON_CLAUDE` is
+  defined later), sits after it; clicking calls `askAboutCodeLine`: `GET /ask/node` (`Asks.line_node`, the
+  same `_line_context` + `_line_node` lookup as line comments, preferring the current step's call) gives the
+  node, then `ask` is filled like `openAsk` (key `code:<node>:<line>`, the walkthrough's explanation of that
+  node + line if there is one, else `src`, the code line, is shown in the header) and `showAsk("line")`.
+  Answers are stored per (node, line), so a code line and the walkthrough line for it share them.
 * **Explorer** (`revealInTree`, `/tree`): read-only project tree following the viewer.
 
 ### Walkthrough and its player

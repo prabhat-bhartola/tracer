@@ -602,6 +602,12 @@ def make_handler(app):
                     return self._send(200, app.chats.send(name, data, chat, body.get("message"), body.get("parts")))
                 except AIError as exc:
                     return self._send(200, {**app.chats.get(m.group(1), chat, name, data), "error": str(exc)})
+            m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/ask/node", path)
+            if m and method == "GET":
+                _, data = app.load(m.group(1))
+                file = qs.get("file") or ""
+                app.resolve_file(m.group(1), file)  # only files the code viewer may show
+                return self._send(200, app.asks.line_node(data, file, int(qs.get("line") or 0), int(qs.get("seq") or 0) or None))
             m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/ask", path)
             if m and method == "GET":
                 return self._send(200, app.asks.list(m.group(1)))

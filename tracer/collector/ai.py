@@ -1380,6 +1380,15 @@ class Asks:
         pending = [{"node": k[1], "line": k[2], "question": q} for k, q in self.pending.items() if k[0] == req_id]
         return {"asks": self.store.asks(req_id), "pending": pending, "model": MODEL}
 
+    def line_node(self, data, rel, line, seq=None):
+        """The recorded call a code viewer line belongs to (the current step's if it's in that code, else the
+        first), so a question about the line can be asked from the code viewer. None if nothing there ran."""
+        ctx = _line_context(data.get("project_root"), rel, line, {})
+        node = ctx and _line_node(data, rel, ctx, seq)
+        if not node:
+            return {"node": None}
+        return {"node": node["id"], "fn": node.get("fn") or "", "file": node.get("file") or rel}
+
     def ask(self, data, node_id, line, explanation, question):
         node = None
 

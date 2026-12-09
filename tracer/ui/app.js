@@ -488,12 +488,31 @@
   lcBtn.innerHTML = ICONS.comment;
   lcBtn.title = "Comment on this line: Claude explains it (and the loop or condition it belongs to) above it (counts toward your plan)";
   lcBtn.setAttribute("aria-label", "Comment on this line");
+  // ...and the Claude icon next to it opens the Claude panel's "This line" tab to ask about that line
+  const askLineBtn = document.createElement("button");
+  askLineBtn.type = "button";
+  askLineBtn.className = "lc-btn ask-line-btn";
+  askLineBtn.title = "Ask Claude about this line (opens the Claude panel; counts toward your plan)";
+  askLineBtn.setAttribute("aria-label", "Ask Claude about this line");
   $("#side-body").addEventListener("mouseover", (e) => {
     const row = e.target.closest(".src-line");
     const code = row && !side.part && row.querySelector(".code");
-    if (code && lcBtn.parentNode !== code) code.appendChild(lcBtn);
+    if (code && lcBtn.parentNode !== code) {
+      if (!askLineBtn.innerHTML) askLineBtn.innerHTML = ICON_CLAUDE;
+      code.append(lcBtn, askLineBtn);
+    }
   });
-  $("#side-body").addEventListener("mouseleave", () => lcBtn.remove());
+  $("#side-body").addEventListener("mouseleave", () => { lcBtn.remove(); askLineBtn.remove(); });
+  askLineBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+  askLineBtn.addEventListener("click", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const row = askLineBtn.closest(".src-line");
+    if (!row || side.part) return;
+    lcBtn.remove(); askLineBtn.remove();
+    const cur = sideIdx()?.steps[side.seq];
+    askAboutCodeLine(side.reqId, side.file, +row.dataset.line, cur && cur.node.file === side.file ? side.seq : null,
+      row.querySelector(".code").textContent.trim());
+  });
   lcBtn.addEventListener("mousedown", (e) => e.stopPropagation());
   lcBtn.addEventListener("click", (e) => {
     e.preventDefault(); e.stopPropagation();
@@ -612,7 +631,8 @@
   // on lines that ran SQL when "Auto SQL" is on; a panel that opened by itself closes again on the next line
   // without SQL.
   let sqlAuto = localStorage.getItem("tracer.sqlAuto") === "1";
-  const sqlp = { open: false, auto: false };
+  // shut: the line (file:line:step) whose panel you closed, so Auto SQL doesn't reopen it there at once
+  const sqlp = { open: false, auto: false, shut: null };
   function paintSqlAutoBtn() {
     const b = $("#side-sqlauto");
     b.setAttribute("aria-pressed", String(sqlAuto));
@@ -649,7 +669,9 @@
     const panel = $("#sqlp"), tab = $("#sql-tab"), lq = lineQueries();
     const has = !!(lq && lq.list.length);
     if (!lq) { panel.classList.add("hidden"); tab.classList.add("hidden"); sqlp.open = false; return; }
-    if (!sqlp.open && sqlAuto && has) { sqlp.open = true; sqlp.auto = true; }
+    const here = `${lq.file}:${lq.line}:${side.seq ?? ""}`;
+    if (sqlp.shut && sqlp.shut !== here) sqlp.shut = null;  // moved on: Auto SQL may open it again
+    if (!sqlp.open && sqlAuto && has && !sqlp.shut) { sqlp.open = true; sqlp.auto = true; }
     else if (sqlp.open && sqlp.auto && !has) sqlp.open = false;  // opened by itself: close once past the SQL
     panel.classList.toggle("hidden", !sqlp.open);
     tab.classList.toggle("hidden", sqlp.open);
@@ -677,8 +699,12 @@
       </div>`;
     }).join("");
   }
-  $("#sql-tab").onclick = () => { sqlp.open = true; sqlp.auto = false; syncSqlPanel(); };
-  $("#sqlp-close").onclick = () => { sqlp.open = false; sqlp.auto = false; syncSqlPanel(); };
+  $("#sql-tab").onclick = () => { sqlp.open = true; sqlp.auto = false; sqlp.shut = null; syncSqlPanel(); };
+  $("#sqlp-close").onclick = () => {
+    const lq = lineQueries();
+    sqlp.open = false; sqlp.auto = false; sqlp.shut = lq ? `${lq.file}:${lq.line}:${side.seq ?? ""}` : null;
+    syncSqlPanel();
+  };
   $("#sqlp-body").addEventListener("click", (e) => {
     const a = e.target.closest(".sqlp-open");
     if (!a || !state.detail || state.detail.id !== side.reqId) return;
@@ -1753,7 +1779,8 @@
   // Right Shift + a key toggles a part of the page (left Shift does nothing, so typing stays normal).
   // Holding Right Shift for half a second shows a card listing them; it stays open while Shift is held (using a
   // shortcut doesn't close it) and closes when Shift is let go. A shortcut used before it shows stops it showing.
-  // Ignored while typing in a text field, where Shift + these keys type " : | }.
+  // Ignored while typing in a text field, where Shift + these keys type " : | { } < >, except Right Shift + . in
+  // the Claude box, which closes the Claude panel.
   (function rightShiftKeys() {
     const sideHidden = () => $("#side").classList.contains("hidden");
     const KEYS = [
@@ -1767,6 +1794,18 @@
         const b = $("#walk-play-view");
         if (b && !b.disabled && b.offsetParent) b.click();
         else toast(b ? "Play from endpoint isn't available for this request." : "Open a request's Walkthrough tab to play from the endpoint.");
+      }],
+      ["Period", ".", "Open / close the Claude panel", () => {
+        if (!$("#ask").classList.contains("hidden")) $("#ask-close").click();
+        else if (state.detail) $("#ask-tab").click();
+        else toast("Open a request to chat with Claude about it.");
+      }],
+      ["Comma", ",", "Open / close the SQL panel", async () => {
+        if (!$("#sqlp").classList.contains("hidden")) { $("#sqlp-close").click(); return; }
+        if (sideHidden()) $("#side-tab").click();
+        for (let i = 0; i < 40 && $("#sql-tab").classList.contains("hidden") && $("#sqlp").classList.contains("hidden"); i++) await new Promise((r) => setTimeout(r, 50));
+        if (!$("#sql-tab").classList.contains("hidden")) $("#sql-tab").click();
+        else if ($("#sqlp").classList.contains("hidden")) toast("Open a line in the code viewer to see its SQL.");
       }],
       ["BracketRight", "]", "Show / hide the request list", () => (document.body.classList.contains("list-collapsed") ? $("#list-expand") : $("#list-collapse")).click()],
     ];
@@ -1789,10 +1828,13 @@
         return;
       }
       clearTimeout(timer); timer = 0; // another key while holding: don't pop the card up later
-      if (!held || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typing()) return;
+      if (!held || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
       const hit = KEYS.find(([code]) => code === e.code);
-      if (!hit) return;
+      // In a text box only Right Shift + . works, from the Claude box, so it can close the panel it opened
+      // (type > there with left Shift); elsewhere the keys type as usual.
+      if (!hit || (typing() && !(e.code === "Period" && document.activeElement === $("#ask-input")))) return;
       e.preventDefault();
+      e.stopImmediatePropagation();  // Right Shift + , / . aren't the walkthrough's speed keys (left Shift + < / > are)
       if (!e.repeat) hit[3]();
     }, true);
     addEventListener("keyup", (e) => { if (e.code === "ShiftRight" || e.key === "Shift") { held = false; close(); } }, true);
@@ -3172,7 +3214,7 @@
       <button type="button" id="walk-auto" class="walk-btn icon${walkAuto ? " on" : ""}" aria-pressed="${walkAuto}" title="${walkAutoTitle()}" aria-label="Autoplay">${ICONS.loop}</button>
       <button type="button" id="walk-stop" class="walk-btn icon" title="Stop" aria-label="Stop"${on ? "" : " disabled"}>${ICONS.stop}</button>
       <label class="walk-speed" title="Reading speed">Speed <input type="range" id="walk-speed" min="0.5" max="3" step="0.25" value="${walkSpeed}"> <span id="walk-speed-out">${walkSpeed}×</span></label>
-      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Shift+&lt; / Shift+&gt; slower / faster · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ move without going into the functions a line calls"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
+      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Left Shift+&lt; / &gt; slower / faster (Right Shift + , / . open the SQL and Claude panels) · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ move without going into the functions a line calls"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
       <span class="walk-pos" id="walk-pos">${on ? walkPosText() : ""}</span>
     </div>`;
   }
@@ -3638,7 +3680,27 @@
     if (!it) return;
     let node = null;
     (function find(n) { for (const c of n.children || []) { if (c.id === sec.node) node = c; else find(c); } })(d.calls || {});
-    Object.assign(ask, { reqId: d.id, node: sec.node, line: it.line, text: it.text, key, fn: node?.fn || "", file: node?.file || "" });
+    Object.assign(ask, { reqId: d.id, node: sec.node, line: it.line, text: it.text, src: "", key, fn: node?.fn || "", file: node?.file || "" });
+    showAsk("line");
+  }
+
+  // From the Claude icon on a code viewer line: find the recorded call the line belongs to, then open the
+  // same "This line" tab as a walkthrough line (answers are kept per call and line, so both share them).
+  async function askAboutCodeLine(reqId, file, line, seq, src) {
+    const d = state.detail && state.detail.id === reqId ? state.detail : null;
+    if (!d) { toast("Open this request first to ask Claude about its lines."); return; }
+    let r;
+    try { r = await api(`/api/requests/${reqId}/ask/node?` + qs({ file, line, ...(seq != null ? { seq } : {}) })); }
+    catch (e) { toast("Couldn't look up this line: " + e.message, true); return; }
+    if (!r.node) { toast("Nothing around this line ran in this request, so Claude has no recorded values to go on."); return; }
+    let text = "";
+    for (const sec of state.walk[d.id]?.walkthrough?.sections || []) {
+      if (sec.node !== r.node) continue;
+      const it = (sec.items || []).find((x) => x.line === line);
+      if (it) { text = it.text; break; }
+    }
+    Object.assign(ask, { reqId: d.id, node: r.node, line, text, src, key: "code:" + r.node + ":" + line, fn: r.fn, file: r.file });
+    if (!state.asks[d.id]) loadAsks(d.id);
     showAsk("line");
   }
 
@@ -3849,7 +3911,7 @@
     $("#ask-where").textContent = `${ask.fn}  ·  ${ask.file}:${ask.line}`;
     $("#ask-where").title = `${ask.fn} · ${ask.file}:${ask.line}`;
     const qHTML = (q) => q ? `<div class="ask-q">${esc(q)}</div>` : '<div class="ask-q empty">Explain this line in more detail.</div>';
-    $("#ask-body").innerHTML = `<div class="ask-ctx"><span class="walk-line">L${ask.line}</span>${md(ask.text)}
+    $("#ask-body").innerHTML = `<div class="ask-ctx"><span class="walk-line">L${ask.line}</span>${ask.text ? md(ask.text) : `<code>${esc(ask.src || "")}</code>`}
         <div class="ask-ctx-note">Claude also gets this function's source, the real values its variables had, its SQL and the request/response. One answer per question; it counts toward your plan's usage.</div></div>` +
       mine.map((a) => `${qHTML(a.question)}<div class="ask-a">${mdBlock(a.answer)}<div class="ask-meta">Claude Code (${esc(modelName(a.model))}) · ${new Date(a.created * 1000).toLocaleString()}</div></div>`).join("") +
       (pending ? `${qHTML(pending.question)}<div class="spinner" style="padding:2px 0">Claude is reading the code and values…</div>` : "") +
