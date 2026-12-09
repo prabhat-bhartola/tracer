@@ -284,8 +284,31 @@
   const hlCache = new Map();                  // "reqId|file|kind" -> highlighted lines
   function highlighted(key, kind, make) {
     const k = key + "|" + kind;
-    if (!hlCache.has(k)) { hlCache.set(k, make()); if (hlCache.size > 24) hlCache.delete(hlCache.keys().next().value); }
+    if (!hlCache.has(k)) { hlCache.set(k, addArgHints(make(), side.cache[key]?.hints)); if (hlCache.size > 24) hlCache.delete(hlCache.keys().next().value); }
     return hlCache.get(k);
+  }
+  // Ghost parameter names before call arguments, like an IDE's inlay hints: f(name: x). The collector works
+  // them out ([line, column, name], see definition.call_hints); each goes into the line's highlighted HTML
+  // at that character as an empty span whose ::before shows the name, so it's never part of the line's text
+  // (copying, search and line lookups don't see it).
+  function addArgHints(lines, hints) {
+    if (!hints?.length) return lines;
+    const byLine = new Map();
+    for (const [ln, col, name] of hints) (byLine.get(ln) || byLine.set(ln, []).get(ln)).push([col, name]);
+    return lines.map((h, i) => {
+      const want = byLine.get(i + 1);
+      if (!want || !h) return h;
+      let out = "", count = 0, j = 0, w = 0;
+      const tag = (name) => `<span class="arg-hint" data-h="${esc(name)}"></span>`;
+      while (j < h.length) {
+        // insert before this character (and before any tags that open here, but after ones that close)
+        while (w < want.length && want[w][0] <= count && !h.startsWith("</", j)) out += tag(want[w++][1]);
+        if (h[j] === "<") { const e = h.indexOf(">", j); out += h.slice(j, e + 1); j = e + 1; continue; }
+        const len = h[j] === "&" ? h.indexOf(";", j) - j + 1 : 1;
+        out += h.slice(j, j + len); j += len; count++;
+      }
+      return out;
+    });
   }
   function renderSideFile(key) {
     clearMatches();
@@ -574,6 +597,7 @@
     return true;
   }
   function markSide() {
+    if (side.valsOpen && side.seq && !pickedVar() && side.stepVals?.seq !== side.seq) renderVals();  // a new step: its values
     const idx = sideIdx(), file = side.file, body = $("#side-body");
     const seqs = idx && idx.fileSeq.get(file);
     const cur = side.seq && idx?.steps[side.seq];
@@ -840,7 +864,7 @@
       // with the first frame drawn after the new code is laid out, so a slow file can't cut it short.
       const layer = $("#side-layer");
       layer.getAnimations().forEach((a) => a.cancel());
-      if (!reduceMotion.matches) layer.animate([{ opacity: 0 }, { opacity: 0.95 }], { duration: 200, easing: "ease-out", fill: "backwards" });
+      if (!reduceMotion.matches) layer.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: "ease-out", fill: "backwards" });
     }
     box.onclick = (e) => {
       const card = e.target.closest(".stack-card");
@@ -1341,7 +1365,13 @@
     $("#side-body").querySelectorAll(".py-var").forEach((el) => { if (el.textContent === v.name) el.classList.add("picked"); });
   }
 
+  // The values column follows the current step (walkthrough or code panel) unless you picked a name to see
+  // its history; that pick lasts until the walkthrough moves on.
+  const pickedVar = () => !!(side.vals && side.vals.reqId === side.reqId && !side.stepVals);
   async function renderVals() {
+    const idx = sideIdx();
+    if (!pickedVar() && side.seq && !side.ret && idx?.steps[side.seq] && (side.stepVals?.seq !== side.seq || side.stepVals?.reqId !== side.reqId))
+      side.stepVals = { reqId: side.reqId, seq: side.seq, ks: null };
     if (side.stepVals && side.stepVals.reqId === side.reqId && sideIdx()?.steps[side.stepVals.seq]) return renderStepVals();
     const box = $("#side-vals"), v = side.vals;
     if (!v || v.reqId !== side.reqId) {
@@ -1386,7 +1416,7 @@
     for (let j = 0; j < Math.min(k, lines.length); j++) for (const [n, v] of Object.entries(lines[j][1] || {})) before.set(n, v);
     const count = (name) => (name in (node.args || {}) ? 1 : 0) + lines.slice(0, Math.max(0, changes.get(name)[1])).filter((l) => l[1] && name in l[1]).length;
     box.innerHTML = `<div class="vals-head"><div class="vals-name">Step ${sv.seq} · line ${step.line}</div>
-      <div class="vals-sub">in <code>${esc(node.fn)}</code> · follows the walkthrough</div></div>
+      <div class="vals-sub">in <code>${esc(node.fn)}</code> · follows the current step</div></div>
       <div class="vals-list" id="vals-list">${changed.length ? "" : '<div class="vals-empty" style="padding:10px">Nothing changed on this line.</div>'}</div>`;
     const list = $("#vals-list");
     const rows = await Promise.all(changed.map(async ([name, short]) => {
@@ -1511,6 +1541,49 @@
     if (side.ret) { const st = returnStops(side.ret.after); return st[side.ret.k + 1] || idx.steps[side.ret.after + 1] || null; }
     return returnStops(side.seq)[0] || idx.steps[side.seq + 1] || null;
   }
+  // Step over (Ctrl/⌘): where to go from position i of a list of stops (walkthrough stops or code steps).
+  // It skips what runs inside calls made from the current function, and loops: from anywhere in a loop,
+  // forward goes to the first line after it (the innermost loop around the line; again for the next one
+  // out), and back goes to the loop's line as it started (from inside it, or from just after it).
+  // at(k) -> { node, line, ret } for stop k; skipBase(x) adds the caller's own skips (return stops).
+  function overTarget(n, i, delta, at, skipBase, idx, reqId) {
+    const here = at(i), cur = here?.node;
+    if (!cur) return i;
+    const inside = (m) => { for (let p = m && idx.parents.get(m.id); p; p = idx.parents.get(p.id)) if (p.id === cur.id) return true; return false; };
+    const loops = side.cache[reqId + "|" + cur.file]?.loops || [];
+    const around = (line) => loops.filter(([a, b]) => a <= line && line <= b);  // outermost first (sorted by start)
+    const inLoop = (x, [a, b]) => inside(x.node) || (x.node === cur && x.line >= a && x.line <= b);
+    // the first stop of the run of the loop that k is in (its line as the loop started)
+    const loopStart = (r, k) => { while (k - 1 >= 0 && inLoop(at(k - 1), r)) k--; return k; };
+    const skip = (x) => inside(x.node) || skipBase(x);
+    if (delta > 0) {
+      const own = around(here.line), r = own[own.length - 1];
+      let j = i + 1;
+      while (j < n && (skip(at(j)) || (r && inLoop(at(j), r)))) j++;
+      return j < n ? j : i;  // nothing left to step over to
+    }
+    const own = around(here.line);
+    if (own.length) { const k = loopStart(own[own.length - 1], i); if (k < i) return k; }
+    let j = i - 1;
+    while (j >= 0 && skip(at(j))) j--;
+    if (j < 0) return i;
+    const x = at(j);
+    if (x.node === cur) {
+      // just after a loop: back to where it started (the outermost loop that doesn't hold the current line)
+      const r = around(x.line).find(([a, b]) => !(a <= here.line && here.line <= b));
+      if (r) return loopStart(r, j);
+    }
+    return j;
+  }
+  // Ctrl/⌘+click on Prev / Next in the code panel: step over calls and loops (return stops are passed by).
+  function stepOverBy(delta) {
+    const idx = sideIdx();
+    const seq = side.seq;
+    if (!idx || !idx.total || !seq || side.ret) { stepBy(delta); return; }  // on a return stop: a plain step
+    const at = (k) => idx.steps[k + 1] || {};
+    const j = overTarget(idx.total, seq - 1, delta, at, () => false, idx, side.reqId);
+    if (j !== seq - 1) goStep(j + 1);
+  }
   function stepBy(delta) {
     const idx = sideIdx();
     if (!idx || !idx.total) return;
@@ -1537,8 +1610,8 @@
       goStep(fileSeqs.get(pick)[0]);
     } else goStep(1);
   }
-  $("#side-prev").onclick = () => stepBy(-1);
-  $("#side-next").onclick = () => stepBy(1);
+  $("#side-prev").onclick = (e) => (e.ctrlKey || e.metaKey ? stepOverBy(-1) : stepBy(-1));
+  $("#side-next").onclick = (e) => (e.ctrlKey || e.metaKey ? stepOverBy(1) : stepBy(1));
 
   function showSide() {
     const panel = $("#side");
@@ -1777,12 +1850,13 @@
 
   // ---------------------------------------------------------------- right-shift shortcuts
   // Right Shift + a key toggles a part of the page (left Shift does nothing, so typing stays normal).
-  // Holding Right Shift for half a second shows a card listing them; it stays open while Shift is held (using a
-  // shortcut doesn't close it) and closes when Shift is let go. A shortcut used before it shows stops it showing.
+  // Holding Right Shift for half a second shows a card listing them; it closes when Shift is let go or a
+  // shortcut is used. A shortcut used before it shows stops it showing.
   // Ignored while typing in a text field, where Shift + these keys type " : | { } < >, except Right Shift + . in
   // the Claude box, which closes the Claude panel.
   (function rightShiftKeys() {
     const sideHidden = () => $("#side").classList.contains("hidden");
+    const MOD_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
     const KEYS = [
       ["Quote", "'", "Open / close the debugger (values)", () => {
         if (sideHidden()) { $("#side-tab").click(); if (!$("#side").classList.contains("vals-open")) $("#side-vals-toggle").click(); }
@@ -1815,7 +1889,13 @@
     pop.setAttribute("role", "dialog");
     pop.setAttribute("aria-label", "Keyboard shortcuts");
     pop.innerHTML = `<div class="keys-pop-title">Shortcuts</div>` + KEYS.map(([, k, label]) =>
-      `<div class="keys-pop-row"><span class="keys-pop-keys"><kbd>Right Shift</kbd> + <kbd>${esc(k)}</kbd></span><span>${esc(label)}</span></div>`).join("");
+      `<div class="keys-pop-row"><span class="keys-pop-keys"><kbd>Right Shift</kbd> + <kbd>${esc(k)}</kbd></span><span>${esc(label)}</span></div>`).join("") +
+      // other keys, listed for reference (handled elsewhere: the walkthrough's step over, Shift + arrows)
+      `<div class="keys-pop-title keys-pop-sub">Moving around</div>` + [
+        [`<kbd>${MOD_KEY}</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd>`, "Step over calls and loops (walkthrough)"],
+        [`<kbd>${MOD_KEY}</kbd> + click Prev / Next`, "Step over calls and loops (code panel)"],
+        [`<kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd>`, "Scroll the code viewer"],
+      ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("");
     document.body.append(pop);
     let held = false, timer = 0;
     const typing = () => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)); };
@@ -1836,6 +1916,7 @@
       e.preventDefault();
       e.stopImmediatePropagation();  // Right Shift + , / . aren't the walkthrough's speed keys (left Shift + < / > are)
       if (!e.repeat) hit[3]();
+      close();  // a shortcut was used: the card goes (and the timer is cancelled, so it doesn't come up later)
     }, true);
     addEventListener("keyup", (e) => { if (e.code === "ShiftRight" || e.key === "Shift") { held = false; close(); } }, true);
     addEventListener("blur", () => { held = false; close(); });
@@ -3214,7 +3295,7 @@
       <button type="button" id="walk-auto" class="walk-btn icon${walkAuto ? " on" : ""}" aria-pressed="${walkAuto}" title="${walkAutoTitle()}" aria-label="Autoplay">${ICONS.loop}</button>
       <button type="button" id="walk-stop" class="walk-btn icon" title="Stop" aria-label="Stop"${on ? "" : " disabled"}>${ICONS.stop}</button>
       <label class="walk-speed" title="Reading speed">Speed <input type="range" id="walk-speed" min="0.5" max="3" step="0.25" value="${walkSpeed}"> <span id="walk-speed-out">${walkSpeed}×</span></label>
-      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Left Shift+&lt; / &gt; slower / faster (Right Shift + , / . open the SQL and Claude panels) · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ move without going into the functions a line calls"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
+      <span class="walk-keys" title="Keyboard: Space plays or pauses · hold Space to read 1.5× faster · Left Shift+&lt; / &gt; slower / faster (Right Shift + , / . open the SQL and Claude panels) · ↑ / ↓ pause and move one line · Ctrl+↑ / ↓ step over: skip the functions a line calls and whole loops"><kbd>Space</kbd> play/pause · hold for 1.5× · <kbd>Shift</kbd>+<kbd>&lt;</kbd> <kbd>&gt;</kbd> speed · <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> step over</span>
       <span class="walk-pos" id="walk-pos">${on ? walkPosText() : ""}</span>
     </div>`;
   }
@@ -3457,10 +3538,10 @@
     const nodeOf = (x) => x.ret ? x.ret.s.node : idx.steps[x.seq]?.node;
     const cur = here && nodeOf(here);
     if (over && cur && codeOpen()) {
-      const inside = (n) => { for (let p = n && idx.parents.get(n.id); p; p = idx.parents.get(p.id)) if (p.id === cur.id) return true; return false; };
-      const skip = (x) => inside(nodeOf(x)) || (x.ret && (delta < 0 || x.seq === here.seq));
-      while (j > 0 && j < stops.length - 1 && skip(stops[j])) j += delta;
-      if (skip(stops[j])) j = i;  // nothing left to step over to in that direction
+      // skip calls made from this line and loops (see overTarget); return stops only going forward from
+      // a line other than the one they return to
+      const at = (k) => { const x = stops[k], st = x.ret ? x.ret.s : idx.steps[x.seq]; return { node: st?.node, line: st?.line, ret: !!x.ret, seq: x.seq }; };
+      j = overTarget(stops.length, i, delta, at, (x) => x.ret && (delta < 0 || x.seq === here.seq), idx, d.id);
     }
     walkPlay.playing = false;
     stopWalkTicker();
@@ -3617,7 +3698,7 @@
       const k = st.ks[Math.min(walkPlay.sub || 0, st.ks.length - 1)];
       [line, seq] = st.node.seq[k]; ks = [k];
     }
-    if (side.valsOpen) side.stepVals = seq != null ? { reqId: d.id, seq, ks } : null;
+    side.stepVals = seq != null ? { reqId: d.id, seq, ks } : null;  // kept while the values column is closed too
     if (seq != null && side.reqId === d.id && !side.part && sideIdx() && codeOpen()) goStep(seq, true);  // the playing line sits in the middle of the code
     else openSide(d.id, st.node.file, line, seq != null ? { seq, node: st.node } : {});
     if (side.valsOpen) renderVals();

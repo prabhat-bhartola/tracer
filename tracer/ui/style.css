@@ -1002,9 +1002,13 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .top-fs[aria-pressed="true"] { color: var(--accent); }
 .top-fs + .top-toggle { margin-left: 4px; }
 
-/* variables panel over the code: in the dark theme a lighter grey than the near-black panel colour */
-.side-main { --vals-bg: var(--panel-2); }
-@media (prefers-color-scheme: dark) { .side-main { --vals-bg: color-mix(in srgb, var(--panel-2) 82%, var(--text)); } }
+/* variables panel over the code */
+/* black, in both themes (the light theme gives the panel the dark theme's text colours so it reads on black) */
+.side-main { --vals-bg: #000; }
+@media (prefers-color-scheme: light) {
+  .side-main .side-vals { --text: #e3e7ef; --muted: #8b93a6; --panel-2: #1d222c; --border: #2a303c; --accent: #7c95ff; --accent-soft: #1f2846;
+    --ok: #51cf66; --warn: #fcc419; --bad: #ff6b9a; --db: #b197fc; --kw: #8ea2ff; --str: #69db7c; --num: #ff8cb0; --ident: #c5b3ff; color: var(--text); }
+}
 /* glass: the code behind shows through faintly (enough to tell what's there) without getting in the way of
    the values. It's a see-through tint, not a backdrop blur: the top code viewer is drawn at 95% opacity, and
    the browser's backdrop blur can't see into it, so a blur showed only the stacked viewer beneath. The glass
@@ -1015,13 +1019,9 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .side-main .side-vals > :not(.vals-head) { position: relative; z-index: 1; }
 .side-main .side-vals::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: var(--glass-h, 0px); z-index: 0; pointer-events: none;
   background: color-mix(in srgb, var(--vals-bg) 70%, transparent);
-  /* fades out at the bottom (the extra 25%); the left edge is solid, marked by the separator below */
+  /* fades out at the bottom (the extra 25%); no line on the left edge */
   -webkit-mask-image: linear-gradient(#000 calc(100% / 1.25), transparent);
   mask-image: linear-gradient(#000 calc(100% / 1.25), transparent); }
-/* a thin separator on the left edge, as tall as the glass and fading out at the bottom where the glass does */
-.side-main .side-vals::after { content: ""; position: absolute; top: 0; left: 0; width: 1px; height: var(--glass-h, 0px); z-index: 0; pointer-events: none;
-  background: color-mix(in srgb, var(--text) 22%, transparent);
-  -webkit-mask-image: linear-gradient(#000 calc(100% / 1.25), transparent); mask-image: linear-gradient(#000 calc(100% / 1.25), transparent); }
 /* the header is a bit more solid; no divider lines in the panel (under the header, between sections) */
 .side-main .vals-head { z-index: 2; border-bottom: 0; background: color-mix(in srgb, var(--vals-bg) 80%, transparent); }
 .side-main .val-set { border-bottom: 0; }
@@ -1072,3 +1072,16 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 /* the SQL tab belongs to the code viewer: centred on its bottom edge (not the screen's), moving and
    resizing with it */
 .side .sql-tab { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); }
+/* ghost parameter names before call arguments (inlay hints): drawn by ::before, so not part of the text */
+.arg-hint::before { content: attr(data-h) ":"; display: inline-block; margin-right: 4px; padding: 0 4px; border-radius: 4px; font-size: .84em; line-height: 1.35; font-style: normal; font-weight: 400;
+  color: color-mix(in srgb, var(--muted) 85%, transparent); background: color-mix(in srgb, var(--text) 7%, transparent); user-select: none; pointer-events: none; }
+/* stacked calls: the top viewer's see-through (95%) is put on its parts, not the whole viewer, so the values
+   column over the code keeps solid text (only its glass background is see-through). Parts without their own
+   background get the panel colour so the viewer still covers its caller the same way. */
+.side.stacked .side-layer { opacity: 1; background: transparent; }
+.side.stacked .side-layer > :not(.side-main), .side.stacked .side-main > :not(.side-vals) { opacity: .95; }
+.side.stacked .side-code, .side.stacked .tree-grip, .side.stacked .side-note { background-color: var(--panel); }
+/* the values column's resize grip floats over the code: no background, or it shows as a strip on its left */
+.side.stacked .vals-grip:not(:hover):not(:focus-visible) { background: transparent; }
+.keys-pop-sub { margin-top: 10px; }
+.keys-pop-keys { min-width: 190px; }

@@ -1,4 +1,5 @@
 """Collector + web UI server (standard library HTTP server; psycopg only for EXPLAIN)."""
+import ast
 import json
 import mimetypes
 import os
@@ -13,7 +14,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .checks import findings
-from .definition import NotFoundHere, find_definition
+from .definition import NotFoundHere, call_hints, find_definition
 from .ai import AIError, Asks, Chats, CodeComments, LineComments, Summarizer, TableSummarizer, Walkthroughs, endpoint_key, endpoint_summary_stale, _parse, _route
 from .analysis import analyze_request, operation, tables_in  # noqa: F401
 from .explain import ExplainError, Explainer
@@ -337,7 +338,48 @@ class App:
                         ran[int(line)] = ran.get(int(line), 0) + count
                 walk(c)
         walk(data.get("calls") or {})
-        return {"file": rel, "text": text, "ran": ran, "lines_recorded": bool(data.get("lines_recorded"))}
+        return {"file": rel, "text": text, "ran": ran, "lines_recorded": bool(data.get("lines_recorded")),
+                "hints": self._call_hints(data, full), "loops": self._loops(full)}
+
+    _loop_cache = {}  # (path, mtime, size) -> loops
+
+    def _loops(self, full):
+        """[start, end] line ranges of the for / while loops in a Python file (with their else), so stepping
+        over can skip a whole loop; [] if it can't be parsed."""
+        if not full.endswith(".py"):
+            return []
+        st = os.stat(full)
+        key = (full, st.st_mtime_ns, st.st_size)
+        if key not in self._loop_cache:
+            try:
+                with open(full, "rb") as fh:
+                    tree = ast.parse(fh.read())
+                loops = sorted([n.lineno, n.end_lineno] for n in ast.walk(tree) if isinstance(n, (ast.For, ast.AsyncFor, ast.While)))
+            except (SyntaxError, ValueError):
+                loops = []
+            if len(self._loop_cache) > 200:
+                self._loop_cache.clear()
+            self._loop_cache[key] = loops
+        return self._loop_cache[key]
+
+    _hint_cache = {}  # (path, mtime, size) -> hints
+
+    def _call_hints(self, data, full):
+        """Ghost parameter names for the calls in a Python file (see definition.call_hints); [] if unknown."""
+        if not full.endswith(".py"):
+            return []
+        st = os.stat(full)
+        key = (full, st.st_mtime_ns, st.st_size)
+        if key not in self._hint_cache:
+            root = os.path.realpath(data["project_root"])
+            try:
+                hints = call_hints(root, os.path.relpath(full, root))
+            except Exception:  # a hint lookup must never break showing the file
+                hints = []
+            if len(self._hint_cache) > 200:
+                self._hint_cache.clear()
+            self._hint_cache[key] = hints
+        return self._hint_cache[key]
 
     def definition(self, req_id, rel, line, name):
         """Where a name used on a line is defined (static, project files only)."""

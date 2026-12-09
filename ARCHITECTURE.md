@@ -47,7 +47,7 @@ route, table or setting).
 | `tracer/collector/analysis.py` | Tables and operations from SQL, duplicate / N+1 groups, plan facts. |
 | `tracer/collector/checks.py` | "Things to look at": findings with severity, from one trace. |
 | `tracer/collector/ai.py` | Everything written by Claude: function breakdowns, endpoint and table summaries, walkthroughs, code comments, questions, chats. |
-| `tracer/collector/definition.py` | Static "go to definition" over the project's own Python files. |
+| `tracer/collector/definition.py` | Static "go to definition" over the project's own Python files, and the argument-name hints (`call_hints`). |
 | `tracer/collector/markdown.py` | Markdown export of an endpoint. |
 | `tracer/ui/index.html` | Page skeleton: top bar, request list, detail area, code panel (`#side`), Claude panel. |
 | `tracer/ui/app.js` | The whole UI in one IIFE (~4k lines), split into commented sections (see below). |
@@ -154,7 +154,7 @@ All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (c
 | `GET /requests/<id>` , `DELETE` | Full trace with analysis and findings / delete one. |
 | `GET /endpoints`, `/endpoint-summary`, `/endpoints/export.md` | Endpoints view and its summaries. |
 | `/requests/<id>/tables`, `/explain/<n>` | Tables touched; EXPLAIN (ANALYZE opt-in) of one query. |
-| `/requests/<id>/source?file=` | A project file's text plus which lines ran. |
+| `/requests/<id>/source?file=` | A project file's text plus which lines ran, the argument-name hints for its calls, and its loops' line ranges. |
 | `/requests/<id>/tree` | The project's file list for the explorer. |
 | `/requests/<id>/definition`, `/var`, `/open` | Go to definition; a variable's full values; open in VS Code. |
 | `/requests/<id>/ai`, `/walkthrough`, `/comments?file=`, `/table-summaries` | AI: function breakdown, walkthrough, code comments, table summaries (GET = cached, POST = write). |
@@ -215,9 +215,9 @@ walkthrough's speed keys (which, being later capturing listeners on `document`, 
 so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored, and so is anything
 while focus is in an input, textarea, select or contenteditable, except `Period` in `#ask-input` (so the
 shortcut can close the Claude panel it opened and focused). Pressing `ShiftRight` (not a repeat) starts a
-500ms timer that shows `#keys-pop` (built from the same `KEYS` table); any other key, a shortcut included,
-cancels the timer so it never shows after a shortcut. Once shown, shortcuts leave it open; releasing Shift or
-window `blur` hides it.
+500ms timer that shows `#keys-pop` (built from the same `KEYS` table, plus a fixed "Moving around" list of the keys handled elsewhere: step over and Shift + arrows; `MOD_KEY` shows ⌘ on a Mac); any other key, a shortcut included,
+cancels the timer so it never shows after a shortcut. Using a shortcut, releasing Shift or window `blur`
+hides it.
 
 Shift + arrows: a separate capturing `keydown` listener `scrollBy`s `#side-body` (the live view) by three
 `.src-line` heights for ↑ / ↓ and four sideways for ← / →, while `#side` is open and focus isn't in a text
@@ -303,27 +303,42 @@ viewer:
 * Nothing under your eyes moves: `noteLive` records where the live view shows each line
   (`liveScroll`); a new card is anchored so the same line sits at the same screen position; on step out,
   `side.keepY` + `applyKeepY` put the caller's code where its card had it.
-* Motion: entering fades `#side-layer` in with the Web Animations API (opacity 0 → 0.95, its clock starts
+* Motion: entering fades `#side-layer` in with the Web Animations API (opacity 0 → 1, its clock starts
   after the new code is laid out); leaving draws a temporary `.stack-leave` copy (`leaveCard`) and fades it
-  out. Only the top viewer is translucent.
+  out. Only the top viewer is translucent: its 95% opacity sits on its parts (the children of `#side-layer`
+  and of `.side-main`, except `#side-vals`), with the layer itself opaque and transparent and the parts
+  that have no background of their own given `--panel`, so the values column's text stays solid.
 
 ### Other code-panel parts
 
+* **Argument-name hints** (`call_hints` in definition.py, `addArgHints`): `/source` also returns `hints`,
+  `[line, column, name]` for each positional argument of a call that resolves (same `_lookup` / `_member`
+  as go to definition, one resolution per callee and enclosing scope) to a project function or class
+  (`__init__`); `self`/`cls` are dropped for methods (not `@staticmethod`), extra arguments map to `*args`,
+  starred arguments stop it, and an argument that is a name equal to its parameter is skipped. Columns are
+  converted from UTF-8 bytes to characters. Cached per file (path, mtime, size) in `App._call_hints`; any
+  error gives `[]`. In the UI `highlighted` runs `addArgHints` on the highlighted lines (so live view and
+  cards both get them, cached with them): it walks each line's HTML counting text characters (an entity is
+  one) and inserts an empty `<span class="arg-hint" data-h>` before the argument (before tags that open
+  there, after ones that close), drawn by `::before`, so `textContent` is unchanged.
 * **SQL panel** (`syncSqlPanel`, `lineQueries`): the queries the current line ran; Auto SQL opens it.
   ✕ records `sqlp.shut` (`file:line:step`) so Auto SQL doesn't reopen it on that same line straight away
   (it did, so it couldn't be closed); moving to another line clears it, and `#sql-tab` clears it too.
   `#sql-tab` is `position: absolute` (`.side .sql-tab`, overriding the fixed `.ask-tab`), so it's centred on
   the bottom of its positioned parent, the live viewer `#side-layer`, not on the screen.
 * **Values column** (`renderVals`, `/var`): every value a variable had in that call; while the
-  walkthrough plays, `renderStepVals` shows the step's values. Its "Other variables at this point"
+  walkthrough plays, `renderStepVals` shows the step's values. `syncWalkToCode` sets `side.stepVals` even
+  while the column is closed, and `renderVals` switches it to `side.seq` (the code panel's current step)
+  when they differ unless a name was picked (`pickedVar`: `side.vals` set and no `stepVals`); `markSide`
+  re-renders on a new step while it's open. So opening the column always shows the current step. Its "Other variables at this point"
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
   capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
-  `::before` glass layer (70% `--vals-bg`, lighter in the dark theme) is `--glass-h` tall: the content's
+  `::before` glass layer (70% `--vals-bg`, black in both themes; the light theme gives `.side-vals` the dark theme's colour variables so its text reads on black) is `--glass-h` tall: the content's
   height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver). A mask fades out the
-  extra part at the bottom; the left edge is solid (no fade, no shadow). `::after` draws a 1px separator (`--text` at 22%) on the left edge, `--glass-h` tall with the same bottom mask, so it fades out where the glass does. The sticky
+  extra part at the bottom; the left edge is solid (no fade, no shadow). No separator line on the left edge. The sticky
   `.vals-head` is a flat 80% tint; no divider lines (header,
   `.val-set`). No `backdrop-filter`: `#side-vals` sits inside the live
-  layer, which is at 95% opacity, and a backdrop blur there leaves the live code out (only the stacked card
+  layer, whose code is drawn at 95% opacity, and a backdrop blur there leaves the live code out (only the stacked card
   beneath showed through).
 * **Comments** (`paintComments`, `insertCommentRows`, `/comments`): Claude's comments as extra rows
   without line numbers; cards insert the same rows so lines align. `commentsFor(key)` merges what to show
@@ -356,8 +371,14 @@ per code line in execution order with it open. With it open, `walkStops` also ad
 
 `walkStopAt` identifies a stop by walkthrough key, sub-line and `rid`; `goWalkStop` shows it
 (`syncWalkToCode` for ordinary stops, `goRetStop` / `goStep` for the others). `stepWalk(delta, over)`
-handles ↑ / ↓; with `over` (Ctrl/⌘) it skips stops inside calls made from the current function's
-line and the return stops back to it (step over). `playWalkFrom(d, key, paused)` starts the player; the
+handles ↑ / ↓; with `over` (Ctrl/⌘) it asks `overTarget` (shared with the code panel's Ctrl+click on
+Prev / Next, `stepOverBy`, which works on plain steps and does a normal step on a return stop) for the
+target: it skips stops inside calls made from the current function (and, here, the return stops back to
+it), and loops, using the file's `loops` from `/source` (`[start, end]` of every `for` / `while`,
+`App._loops`, cached per file). Forward from a line inside loops it passes every stop of the current call
+inside the innermost one (and everything those lines call); back from inside a loop it goes to the start of
+that loop's run (`loopStart`), and back onto a line inside a loop that doesn't hold the current line (just
+after a loop) it goes to the start of the outermost such loop. `playWalkFrom(d, key, paused)` starts the player; the
 start buttons pass `paused = !walkAuto` (the Autoplay toggle, `toggleWalkAuto`), so with Autoplay off
 they only move to the line and wait.
 

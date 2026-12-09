@@ -293,3 +293,114 @@ def find_definition(root, rel, line, dotted):
             raise NotFoundHere("%s is a folder, not a file." % ".".join(names))
         return {"file": value.rel, "line": 1, "name": names[-1], "kind": "module"}
     return _loc(value.rel, value.node, names[-1], value.kind)
+
+
+# ---------------------------------------------------------------- argument names for calls (inlay hints)
+
+HINT_MAX_CALLS = 6000
+
+
+def _dotted(node):
+    """'a.b.c' for a Name/Attribute chain, else None."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _methods(ctx, rel):
+    """ids of the functions defined directly in a class body in a file (methods), and the static ones."""
+    key = ("methods", rel)
+    if key not in ctx.trees:
+        methods, static = set(), set()
+        for n in ast.walk(ctx.tree(rel)):
+            if isinstance(n, ast.ClassDef):
+                for s in n.body:
+                    if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        methods.add(id(s))
+                        if any(_dotted(d) == "staticmethod" for d in s.decorator_list):
+                            static.add(id(s))
+        ctx.trees[key] = (methods, static)
+    return ctx.trees[key]
+
+
+def _params(ctx, value):
+    """(positional parameter names a call fills, the *args name or None), or None if unknown."""
+    if value.kind == "class":
+        try:
+            init = _member(ctx, value, "__init__")
+        except NotFoundHere:
+            return None
+        if init.kind != "def":
+            return None
+        a = init.node.args
+        return [p.arg for p in a.posonlyargs + a.args][1:], (a.vararg.arg if a.vararg else None)
+    if value.kind != "def":
+        return None
+    a = value.node.args
+    names = [p.arg for p in a.posonlyargs + a.args]
+    methods, static = _methods(ctx, value.rel)
+    if id(value.node) in methods and id(value.node) not in static:
+        names = names[1:]  # self / cls are filled by the call
+    return names, (a.vararg.arg if a.vararg else None)
+
+
+def call_hints(root, rel):
+    """Parameter names for the positional arguments of calls to project functions in a file, like an IDE's
+    inlay hints: [[line, column (characters), name], ...]. Static (same lookup as go to definition); calls
+    that can't be resolved, keyword arguments, and arguments already named like their parameter get none."""
+    if not rel.endswith(".py"):
+        return []
+    ctx = _Ctx(root)
+    try:
+        tree = ctx.tree(rel)
+    except (OSError, SyntaxError, ValueError):
+        return []
+    with open(os.path.join(root, rel), "rb") as fh:
+        lines = fh.read().split(b"\n")
+    resolved, out, n = {}, [], 0
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not call.args:
+            continue
+        n += 1
+        if n > HINT_MAX_CALLS:
+            break
+        dotted = _dotted(call.func)
+        if not dotted:
+            continue
+        chain = tuple(id(s) for s in _enclosing(tree, call.lineno))
+        key = (dotted, chain)
+        if key not in resolved:
+            ctx.hops = 0
+            try:
+                names = dotted.split(".")
+                value = _lookup(ctx, rel, names[0], call.lineno)
+                for attr in names[1:]:
+                    value = _member(ctx, value, attr)
+                resolved[key] = _params(ctx, value)
+            except (NotFoundHere, OSError, SyntaxError, ValueError, RecursionError):
+                resolved[key] = None
+        sig = resolved[key]
+        if not sig:
+            continue
+        params, vararg = sig
+        for i, arg in enumerate(call.args):
+            if isinstance(arg, ast.Starred):
+                break
+            if i < len(params):
+                name = params[i]
+            elif vararg and i == len(params):
+                name = "*" + vararg
+            else:
+                break
+            if isinstance(arg, ast.Name) and arg.id == name:
+                continue
+            raw = lines[arg.lineno - 1] if arg.lineno - 1 < len(lines) else b""
+            col = len(raw[:arg.col_offset].decode("utf-8", errors="replace"))
+            out.append([arg.lineno, col, name])
+    out.sort()
+    return out
