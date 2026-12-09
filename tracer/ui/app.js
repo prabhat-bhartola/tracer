@@ -1749,6 +1749,56 @@
     });
   })();
 
+  // ---------------------------------------------------------------- right-shift shortcuts
+  // Right Shift + a key toggles a part of the page (left Shift does nothing, so typing stays normal).
+  // Holding Right Shift for a quarter of a second shows a card listing them; it stays open while Shift is held (using a
+  // shortcut doesn't close it) and closes when Shift is let go. A shortcut used before it shows stops it showing.
+  // Ignored while typing in a text field, where Shift + these keys type " : | }.
+  (function rightShiftKeys() {
+    const sideHidden = () => $("#side").classList.contains("hidden");
+    const KEYS = [
+      ["Quote", "'", "Open / close the debugger (values)", () => {
+        if (sideHidden()) { $("#side-tab").click(); if (!$("#side").classList.contains("vals-open")) $("#side-vals-toggle").click(); }
+        else $("#side-vals-toggle").click();
+      }],
+      ["Semicolon", ";", "Open / close the code viewer", () => (sideHidden() ? $("#side-tab") : $("#side-close")).click()],
+      ["Backslash", "\\", "Full screen on / off", () => $("#full-screen").click()],
+      ["BracketLeft", "[", "Play the walkthrough from the endpoint", () => {
+        const b = $("#walk-play-view");
+        if (b && !b.disabled && b.offsetParent) b.click();
+        else toast(b ? "Play from endpoint isn't available for this request." : "Open a request's Walkthrough tab to play from the endpoint.");
+      }],
+      ["BracketRight", "]", "Show / hide the request list", () => (document.body.classList.contains("list-collapsed") ? $("#list-expand") : $("#list-collapse")).click()],
+    ];
+    const pop = document.createElement("div");
+    pop.id = "keys-pop";
+    pop.className = "keys-pop hidden";
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "Keyboard shortcuts");
+    pop.innerHTML = `<div class="keys-pop-title">Shortcuts</div>` + KEYS.map(([, k, label]) =>
+      `<div class="keys-pop-row"><span class="keys-pop-keys"><kbd>Right Shift</kbd> + <kbd>${esc(k)}</kbd></span><span>${esc(label)}</span></div>`).join("");
+    document.body.append(pop);
+    let held = false, timer = 0;
+    const typing = () => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)); };
+    const close = () => { clearTimeout(timer); timer = 0; pop.classList.add("hidden"); };
+    addEventListener("keydown", (e) => {
+      if (e.code === "ShiftRight") {
+        if (e.repeat || held) return;
+        held = true;
+        if (!typing()) timer = setTimeout(() => { timer = 0; pop.classList.remove("hidden"); }, 250);
+        return;
+      }
+      clearTimeout(timer); timer = 0; // another key while holding: don't pop the card up later
+      if (!held || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typing()) return;
+      const hit = KEYS.find(([code]) => code === e.code);
+      if (!hit) return;
+      e.preventDefault();
+      if (!e.repeat) hit[3]();
+    }, true);
+    addEventListener("keyup", (e) => { if (e.code === "ShiftRight" || e.key === "Shift") { held = false; close(); } }, true);
+    addEventListener("blur", () => { held = false; close(); });
+  })();
+
   // Small Python highlighter for the side panel; returns one HTML string per line.
   const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self cls".split(" "));
   const PY_RE = /([rRbBuUfF]{0,2}"""[\s\S]*?"""|[rRbBuUfF]{0,2}'''[\s\S]*?'''|[rRbBuUfF]{0,2}"(?:\\.|[^"\\\n])*"|[rRbBuUfF]{0,2}'(?:\\.|[^'\\\n])*')|(#[^\n]*)|(@[\w.]+)|\b(\d[\d_]*(?:\.\d+)?)\b|\b([A-Za-z_]\w*)\b/g;

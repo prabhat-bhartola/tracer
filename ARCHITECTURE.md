@@ -205,6 +205,17 @@ The top bar's full-screen button (`#full-screen`, next to `#top-collapse`) calls
 `document.documentElement.requestFullscreen()` / `exitFullscreen()`; `paintFs` swaps its icon on
 `fullscreenchange`, it's hidden when `document.fullscreenEnabled` is false, and a refusal shows a toast.
 
+Right-Shift shortcuts (`rightShiftKeys`): capturing `keydown`/`keyup` listeners track whether `ShiftRight` is
+held (`held`); with it held, `e.code` `Quote` / `Semicolon` / `Backslash` / `BracketLeft` / `BracketRight` click the existing
+controls: the values toggle (opening the code panel first via `#side-tab` if it's closed, and turning
+values on), `#side-tab` / `#side-close`, `#full-screen`, `#walk-play-view` (only when it's on screen and enabled, else a toast), `#list-expand` /
+`#list-collapse`. Codes, not keys,
+so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored, and so is anything
+while focus is in an input, textarea, select or contenteditable. Pressing `ShiftRight` (not a repeat) starts a
+250ms timer that shows `#keys-pop` (built from the same `KEYS` table); any other key, a shortcut included,
+cancels the timer so it never shows after a shortcut. Once shown, shortcuts leave it open; releasing Shift or
+window `blur` hides it.
+
 ### Sections of app.js (search for the comment banners `// ----`)
 
 utils · file links · side panel (source viewer) · code comments · SQL panel · stacked calls · highlight
@@ -297,8 +308,10 @@ viewer:
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
   capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
   `::before` glass layer (70% `--vals-bg`, lighter in the dark theme) is `--glass-h` tall: the content's
-  height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver), with the extra part
-  masked to fade out. The sticky `.vals-head` is 80%. No `backdrop-filter`: `#side-vals` sits inside the live
+  height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver). A mask fades out the
+  extra part at the bottom; the left edge is solid (no fade, no shadow). `::after` draws a 1px separator (`--text` at 22%) on the left edge, `--glass-h` tall with the same bottom mask, so it fades out where the glass does. The sticky
+  `.vals-head` is a flat 80% tint; no divider lines (header,
+  `.val-set`). No `backdrop-filter`: `#side-vals` sits inside the live
   layer, which is at 95% opacity, and a backdrop blur there leaves the live code out (only the stacked card
   beneath showed through).
 * **Comments** (`paintComments`, `insertCommentRows`, `/comments`): Claude's comments as extra rows
