@@ -1393,6 +1393,22 @@
     return `<details${depth < 2 ? " open" : ""}><summary>${k}${label}</summary><div>${kids.map(([kk, y]) => valHTML(y, kk, depth + 1)).join("") || '<div class="more">empty</div>'}${more}</div></details>`;
   }
 
+  // The glass behind the values (CSS ::before) is as tall as what's written in the panel plus 25%; kept up
+  // to date as the panel's content, size and open/closed sections change.
+  (function fitValsGlass() {
+    const box = $("#side-vals");
+    let raf = 0;
+    const fit = () => {
+      raf = 0;
+      let h = 0;
+      for (const c of box.children) if (getComputedStyle(c).position !== "sticky") h = Math.max(h, c.offsetTop + c.offsetHeight);
+      for (const c of box.children) if (getComputedStyle(c).position === "sticky") h = Math.max(h, c.offsetHeight);
+      box.style.setProperty("--glass-h", Math.ceil(h * 1.25) + "px");
+    };
+    const queue = () => { if (!raf) raf = requestAnimationFrame(fit); };
+    new ResizeObserver(queue).observe(box);
+    new MutationObserver(queue).observe(box, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["open"] });
+  })();
   // "Other variables at this point" stays open or closed across steps until you change it (remembered)
   let othersOpen = localStorage.getItem("tracer.valsOthers") === "1";
   $("#side-vals").addEventListener("toggle", (e) => {

@@ -295,7 +295,12 @@ viewer:
 * **Values column** (`renderVals`, `/var`): every value a variable had in that call; while the
   walkthrough plays, `renderStepVals` shows the step's values. Its "Other variables at this point"
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
-  capturing `toggle` listener. Over the code it's 45% solid, lighter in the dark theme (`--vals-bg`).
+  capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
+  `::before` glass layer (70% `--vals-bg`, lighter in the dark theme) is `--glass-h` tall: the content's
+  height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver), with the extra part
+  masked to fade out. The sticky `.vals-head` is 80%. No `backdrop-filter`: `#side-vals` sits inside the live
+  layer, which is at 95% opacity, and a backdrop blur there leaves the live code out (only the stacked card
+  beneath showed through).
 * **Comments** (`paintComments`, `insertCommentRows`, `/comments`): Claude's comments as extra rows
   without line numbers; cards insert the same rows so lines align. `commentsFor(key)` merges what to show
   above each line: the Comments toggle's comments, then line comments (`{t, line}`, with a ✕
