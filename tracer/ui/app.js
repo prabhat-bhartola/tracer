@@ -71,6 +71,7 @@
   const svg = (body, extra = "") => `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"${extra}>${body}</svg>`;
   const ICONS = {
     files: svg('<path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h5.6c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/>'),
+    ghost: svg('<path d="M3.8 13.8V7.2a4.2 4.2 0 0 1 8.4 0v6.6l-1.4-1.1-1.4 1.1L8 12.7l-1.4 1.1-1.4-1.1z"/><circle cx="6.4" cy="7.2" r=".7"/><circle cx="9.6" cy="7.2" r=".7"/>'),
     prev: svg('<path d="M10 3.5 5.5 8l4.5 4.5"/>'),
     next: svg('<path d="M6 3.5 10.5 8 6 12.5"/>'),
     out: svg('<path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7M3 14h10"/>'),
@@ -597,6 +598,7 @@
     return true;
   }
   function markSide() {
+    if (side.seq) side.lastSeq = { reqId: side.reqId, seq: side.seq };  // the current step, kept while you look at other files (double tap Shift returns to it)
     if (side.valsOpen && side.seq && !pickedVar() && side.stepVals?.seq !== side.seq) renderVals();  // a new step: its values
     const idx = sideIdx(), file = side.file, body = $("#side-body");
     const seqs = idx && idx.fileSeq.get(file);
@@ -623,6 +625,7 @@
     markJump(body, idx, cur, curLine);
     const target = document.getElementById("src-" + (curLine || side.line));
     if (target) target.classList.add(curLine ? "step" : "target");
+    paintGhost();
     $("#side-out").disabled = !canStepOut();
     $("#side-prev").disabled = $("#side-next").disabled = !(idx && idx.total);
     const ranCount = seqs ? seqs.size : Object.keys(side.cache[side.reqId + "|" + file]?.ran || {}).length;
@@ -779,6 +782,7 @@
   };
   // The calls leading to the current step, outermost first (the last one is the current function).
   function callChain() {
+    if (side.ghostChain) return side.ghostChain;  // the ghost is on: the stack stays as it was when it started
     const idx = sideIdx(), st = side.seq && idx?.steps[side.seq];
     if (!st) return [];
     const chain = [];
@@ -1785,7 +1789,7 @@
 
   $("#side-close").onclick = closeSide;
   $("#side-vsc").innerHTML = ICON_VSC;
-  for (const [id, icon] of [["side-tree-toggle", "files"], ["side-prev", "prev"], ["side-next", "next"], ["side-out", "out"], ["side-vals-toggle", "values"], ["side-max", "square"], ["side-close", "close"]]) $("#" + id).innerHTML = ICONS[icon];
+  for (const [id, icon] of [["side-tree-toggle", "files"], ["side-ghost", "ghost"], ["side-prev", "prev"], ["side-next", "next"], ["side-out", "out"], ["side-vals-toggle", "values"], ["side-max", "square"], ["side-close", "close"]]) $("#" + id).innerHTML = ICONS[icon];
   $("#side-vsc").onclick = () => side.file && openInVSCode(side.reqId, side.file, side.line);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#side").classList.contains("hidden") && !document.querySelector(".flow-overlay")) closeSide();
@@ -1906,9 +1910,20 @@
         [`<kbd>${MOD_KEY}</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd>`, "Step over calls and loops (walkthrough)"],
         [`<kbd>${MOD_KEY}</kbd> + click Prev / Next`, "Step over calls and loops (code panel)"],
         [`<kbd>Shift</kbd> + <kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd>`, "Scroll the chosen panel (code viewer at first); goes back when you let go of Shift"],
+        [`<kbd>Shift</kbd> + arrows, then <kbd>Ctrl</kbd>`, "Keep the new position (don't go back when Shift is let go)"],
+        [`<kbd>Shift</kbd> <kbd>Shift</kbd> (double tap)`, "Back to the current line in the code viewer"],
+        [`<kbd>Ctrl</kbd> + <kbd>Shift</kbd>`, "Ghost on / off: walk the code line by line"],
         [`<kbd>Right Shift</kbd> + <kbd>/</kbd>`, "Choose the next open panel for Shift + arrows"],
         [`<kbd>Right Shift</kbd> + <kbd>1</kbd>–<kbd>5</kbd>`, "Choose (and open): 1 walkthrough · 2 code · 3 debugger · 4 Claude · 5 SQL"],
-      ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("");
+      ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("") +
+      // the ghost's own keys, shown only while it's on (body.ghost-on)
+      `<div class="keys-pop-ghost"><div class="keys-pop-title keys-pop-sub">Ghost mode</div>` + [
+        [`<kbd>↑</kbd> / <kbd>↓</kbd>`, "Move the ghost one line"],
+        [`<kbd>Ctrl</kbd> + <kbd>+</kbd>`, "Go into the highlighted call"],
+        [`<kbd>Ctrl</kbd> + <kbd>−</kbd>`, "Come back out of the call"],
+        [`<kbd>Ctrl</kbd> + <kbd>&lt;</kbd> / <kbd>&gt;</kbd>`, "Choose between calls on the line"],
+        [`<kbd>Ctrl</kbd> + <kbd>Shift</kbd>`, "Ghost off (back to the current line)"],
+      ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("") + `</div>`;
     document.body.append(pop);
     let held = false, timer = 0;
     const typing = () => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)); };
@@ -1939,14 +1954,16 @@
   // Shift + arrow keys scroll one open panel: the code viewer by default (the live view, the one in front when
   // calls are stacked), or the one you pick: Right Shift + / goes to the next open panel, Right Shift + 1–5 picks
   // one (opening it if needed). The pick is remembered. Letting go of Shift scrolls everything you moved back
-  // to where it was, so it's a quick look around. Either Shift; not while typing.
+  // to where it was, so it's a quick look around, unless you press Ctrl (with Shift still held) after
+  // scrolling, which keeps it there; double tap Shift to go back to where you were before the kept moves.
+  // Either Shift; not while typing.
   const sideIsHidden = () => $("#side").classList.contains("hidden");
   const waitUntil = async (ok, ms = 2000) => { for (let t = 0; t < ms && !ok(); t += 50) await new Promise((r) => setTimeout(r, 50)); return ok(); };
   const SCROLL_PANES = [
     { id: "walk", label: "the walkthrough (request details)", el: () => $("#detail"), box: () => $("#detail"),
       open: () => !!state.detail && state.view === "requests" && !!$("#detail"),
       show: () => { if (state.detail && state.tab !== "walk") document.querySelector('.tabs button[data-tab="walk"]')?.click(); } },
-    { id: "code", label: "the code viewer", el: () => $("#side-body"), box: () => $(".side-code"),
+    { id: "code", label: "the code viewer", el: () => $("#side-body"), box: () => $("#side"),
       open: () => !sideIsHidden(), show: () => { if (sideIsHidden()) $("#side-tab").click(); } },
     { id: "vals", label: "the debugger (values)", el: () => $("#side-vals"), box: () => $("#side-vals"),
       open: () => !sideIsHidden() && $("#side").classList.contains("vals-open") && !side.part,
@@ -1989,8 +2006,57 @@
     setScrollTarget(p);
   }
   const typingNow = () => { const a = document.activeElement; return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.getAttribute("role") === "separator"); };
+  let ghostComboUsed = false;      // the Ctrl + Shift being held was used for something else (see the ghost below)
   const scrolledFrom = new Map();  // panel element -> where it was when this Shift press started moving it
+  const keptFrom = new Map();      // panel element -> where it was before the moves you kept with Ctrl
+  // double tap Shift: the code viewer goes back to the current step's line, however you got away from it
+  // (scrolling, another file, go to definition), scrolled fully left; other panels go back to where they
+  // were before the moves you kept (keptFrom)
+  let shiftDownAt = 0, shiftOther = false, lastTapUp = 0;
+  const backToOrigin = async () => {
+    const body = $("#side-body"), toLine = !sideIsHidden() && currentStep();
+    let moved = false;
+    for (const [el, at] of keptFrom) {
+      if (!el.isConnected || (toLine && el === body)) continue;
+      el.scrollTo({ top: at.top, left: at.left, behavior: "auto" }); moved = true;
+    }
+    keptFrom.clear();
+    if (toLine) { toast("Back to the current line."); await toCurrentLine(); }
+    else if (moved) toast("Back to where you started.");
+  };
+  // the current step (side.seq, or the last one while another file is open), as [seq, step] or null
+  const currentStep = () => {
+    const seq = side.seq || (side.lastSeq?.reqId === side.reqId ? side.lastSeq.seq : null);
+    const st = seq && sideIdx()?.steps[seq];
+    return st ? [seq, st] : null;
+  };
+  // the code viewer back on the current step's line: centred, scrolled fully left, at once
+  async function toCurrentLine() {
+    const cur = currentStep();
+    if (!cur || sideIsHidden()) return;
+    const [seq, st] = cur;
+    if (st.node.file === side.file && !side.part) goStep(seq, false);
+    else await openSide(side.reqId, st.node.file, st.line, { nav: true, seq, node: st.node });  // another file
+    document.getElementById("src-" + st.line)?.scrollIntoView({ block: "center", behavior: "auto" });
+    $("#side-body").scrollLeft = 0;
+  }
   addEventListener("keydown", (e) => {
+    // Ctrl while Shift is held, after scrolling: keep the new position (letting go of Shift won't move it
+    // back). Only for what was scrolled so far; scroll again and it goes back unless Ctrl is pressed again.
+    if (e.key === "Shift") {
+      if (e.repeat) return;
+      if (performance.now() - lastTapUp < 350) { lastTapUp = 0; if (!ghost) backToOrigin(); }  // not while the ghost is on
+      shiftDownAt = performance.now(); shiftOther = e.ctrlKey || e.metaKey;  // Ctrl + Shift isn't a tap of Shift
+      return;
+    }
+    shiftOther = true;  // not a plain tap of Shift
+    if (e.key === "Control" && e.shiftKey && scrolledFrom.size && !e.repeat) {
+      for (const [el, at] of scrolledFrom) if (!keptFrom.has(el)) keptFrom.set(el, at);
+      scrolledFrom.clear();
+      ghostComboUsed = true;  // this Ctrl + Shift kept a scroll: it doesn't also turn the ghost on / off
+      toast("Kept here: letting go of Shift won't scroll back (double tap Shift to go back to where you started).");
+      return;
+    }
     if (!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typingNow()) return;
     const dir = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
     const p = dir && scrollPane();
@@ -1998,6 +2064,7 @@
     const el = p.el();
     if (!el) return;
     e.preventDefault();
+    $("#keys-pop")?.classList.add("hidden");  // scrolling: the shortcuts card gets out of the way
     if (!scrolledFrom.has(el)) scrolledFrom.set(el, { top: el.scrollTop, left: el.scrollLeft });
     const lh = p.id === "code" ? (el.querySelector(".src-line")?.offsetHeight || 19) : 20;
     el.scrollBy(dir[0] * lh * 4, dir[1] * lh * 3);
@@ -2008,8 +2075,170 @@
     for (const [el, at] of scrolledFrom) if (el.isConnected) el.scrollTo({ top: at.top, left: at.left, behavior: "auto" });
     scrolledFrom.clear();
   };
-  addEventListener("keyup", (e) => { if (e.key === "Shift" && !e.shiftKey) scrollBack(); }, true);
+  addEventListener("keyup", (e) => {
+    if (e.key !== "Shift") return;
+    lastTapUp = !shiftOther && performance.now() - shiftDownAt < 300 ? performance.now() : 0;
+    if (!e.shiftKey) scrollBack();
+  }, true);
   addEventListener("blur", scrollBack);
+
+  // ---------------------------------------------------------------- ghost: walk the code line by line
+  // Ctrl + Shift (pressed and let go with no other key) turns the ghost on or off. It's a maroon line in the
+  // code viewer that starts on the current line; ↑ / ↓ move it one line at a time through every line (not just
+  // the ones that ran), and it never goes into a call by itself. The calls on its line that go to project
+  // functions or classes are highlighted, the selected one more strongly (the first at first); Ctrl + < / >
+  // choose another, Ctrl + plus goes into it (source only: no recorded values), Ctrl + minus comes back out
+  // (from the function the ghost started in: to its caller in this request). Turning it off brings the code
+  // viewer back to the current line.
+  let ghost = null;  // { file, line, stack: [{ file, line }], base: node, calls: [{ name, at, end, def }], sel }
+  const ghostDefs = new Map();  // "reqId|file|line|dotted" -> definition (or null)
+  const GHOST_SKIP = new Set("if elif while for in not and or return yield await assert del print with as lambda is except raise def class".split(" "));
+  function ghostRow() { return ghost && ghost.file === side.file && !side.part ? document.getElementById("src-" + ghost.line) : null; }
+  function paintGhost() {
+    document.querySelectorAll("#side-body .src-line.ghost-line").forEach((el) => el.classList.remove("ghost-line"));
+    document.body.classList.toggle("ghost-on", !!ghost);
+    const row = ghostRow();
+    if (row) row.classList.add("ghost-line");
+    paintGhostCalls();
+  }
+  // the calls on the ghost line: names followed by "(", outside strings and comments, that go to a project
+  // function or class (looked up like go to definition)
+  async function findGhostCalls() {
+    const row = ghostRow();
+    if (!row) return;
+    const g = ghost, code = row.querySelector(".code"), text = code.textContent, found = [];
+    const skipAt = (i) => { const n = textAt(code, i)?.node.parentElement; return !!n?.closest(".py-s, .py-c"); };
+    for (const m of text.matchAll(/(?<![\w.])([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\(/g)) {
+      const dotted = m[1].replace(/\s+/g, ""), last = dotted.split(".").pop();
+      if (GHOST_SKIP.has(dotted) || /\b(def|class)\s+$/.test(text.slice(0, m.index))) continue;
+      const end = m.index + m[1].length, at = end - last.length;
+      if (skipAt(at)) continue;
+      found.push({ name: dotted, at, end });
+    }
+    await Promise.all(found.map(async (c) => {
+      const key = `${side.reqId}|${g.file}|${g.line}|${c.name}`;
+      if (!ghostDefs.has(key)) {
+        let r = null;
+        try { r = await api(`/api/requests/${side.reqId}/definition?` + qs({ file: g.file, line: g.line, name: c.name })); } catch { r = null; }
+        ghostDefs.set(key, r && !r.error && (r.kind === "def" || r.kind === "class") ? r : null);
+      }
+      c.def = ghostDefs.get(key);
+    }));
+    if (ghost !== g || g.file !== side.file) return;
+    g.calls = found.filter((c) => c.def);
+    g.sel = 0;
+    paintGhostCalls();
+  }
+  // the text node and offset at character i of el's text
+  function textAt(el, i) {
+    const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) { if (i <= n.length) return { node: n, off: i }; i -= n.length; }
+    return null;
+  }
+  function paintGhostCalls() {
+    if (!window.CSS?.highlights) return;
+    CSS.highlights.delete("ghost-call"); CSS.highlights.delete("ghost-sel");
+    const row = ghostRow();
+    if (!row || !ghost.calls?.length) return;
+    const code = row.querySelector(".code"), all = [], sel = [];
+    ghost.calls.forEach((c, i) => {
+      const a = textAt(code, c.at), b = textAt(code, c.end);
+      if (!a || !b) return;
+      const r = document.createRange();
+      r.setStart(a.node, a.off); r.setEnd(b.node, b.off);
+      (i === ghost.sel ? sel : all).push(r);
+    });
+    CSS.highlights.set("ghost-call", new Highlight(...all));
+    CSS.highlights.set("ghost-sel", new Highlight(...sel));
+  }
+  function ghostShow() {
+    paintGhost();
+    ghostRow()?.scrollIntoView({ block: "nearest", behavior: "auto" });
+    if (ghost) { ghost.calls = []; findGhostCalls(); }
+  }
+  async function ghostOn() {
+    if (sideIsHidden()) { $("#side-tab").click(); await waitUntil(() => !sideIsHidden() && !!$("#side-body .src-line")); }
+    if (side.part) { toast("The ghost walks code files; open one in the code viewer first."); return; }
+    const cur = currentStep();
+    let line = cur && cur[1].node.file === side.file ? cur[1].line : 0;
+    if (!line) {  // not in the current step's file: the first line in view
+      const top = $("#side-body").getBoundingClientRect().top;
+      line = +([...document.querySelectorAll("#side-body .src-line")].find((r) => r.getBoundingClientRect().bottom > top + 4)?.dataset.line || side.line || 1);
+    }
+    side.ghostChain = callChain();  // the stacked callers stay put; the ghost moves in the viewer on top
+    ghost = { file: side.file, line, stack: [], base: cur && cur[1].node.file === side.file ? cur[1].node : null, calls: [], sel: 0 };
+    ghostShow();
+    toast("Ghost on");
+  }
+  async function ghostOff() {
+    ghost = null;
+    side.ghostChain = null;
+    paintGhost();
+    toast("Ghost off");
+    await toCurrentLine();
+  }
+  function ghostMove(d) {
+    if (ghost.file !== side.file) { openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }).then(ghostShow); return; }
+    const last = document.querySelectorAll("#side-body .src-line").length;
+    const line = Math.min(last, Math.max(1, ghost.line + d));
+    if (line === ghost.line) return;
+    ghost.line = line;
+    ghostShow();
+  }
+  async function ghostInto() {
+    const c = ghost.calls?.[ghost.sel];
+    if (!c) { toast("No call on this line that the ghost can go into (only project functions and classes)."); return; }
+    ghost.stack.push({ file: ghost.file, line: ghost.line, base: ghost.base });
+    Object.assign(ghost, { file: c.def.file, line: c.def.line, base: null });
+    await openSide(side.reqId, c.def.file, c.def.line, { nav: true, seq: null, node: null });
+    ghostShow();
+    toast(`Into ${c.name} → ${c.def.file}:${c.def.line}`);
+  }
+  async function ghostOut() {
+    let to = ghost.stack.pop();
+    if (!to) {  // the function the ghost started in: its caller in this request
+      const parent = ghost.base && sideIdx()?.parents.get(ghost.base.id);
+      if (!parent || ghost.base.call_line == null) { toast("Nothing to go back out to."); return; }
+      to = { file: parent.file, line: ghost.base.call_line, base: parent };
+    }
+    Object.assign(ghost, { file: to.file, line: to.line, base: to.base });
+    await openSide(side.reqId, to.file, to.line, { nav: true, seq: null, node: null });
+    ghostShow();
+    ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" });
+  }
+  // Ctrl + Shift on its own: on / off (when let go, so Ctrl + Shift + < / > don't count)
+  let ghostCombo = false, ghostComboOther = false;
+  addEventListener("keydown", (e) => {
+    if (e.key === "Control" || e.key === "Shift") {
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && !e.repeat && !ghostCombo) { ghostCombo = true; ghostComboOther = false; }
+      return;
+    }
+    if (ghostCombo) ghostComboOther = true;
+    if (!ghost || typingNow() || e.altKey || e.metaKey) return;
+    const k = e.code;
+    let act = null;
+    if (!e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => ghostMove(e.key === "ArrowDown" ? 1 : -1);
+    else if (e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => {};  // the walkthrough's step over: the real step stays put while the ghost is on
+    else if (e.ctrlKey && (k === "Equal" || k === "NumpadAdd")) act = ghostInto;
+    else if (e.ctrlKey && !e.shiftKey && (k === "Minus" || k === "NumpadSubtract")) act = ghostOut;
+    else if (e.ctrlKey && e.shiftKey && (k === "Comma" || k === "Period")) act = () => {
+      const n = ghost.calls?.length || 0;
+      if (n < 2) { toast(n ? "Only one call on this line." : "No calls on this line."); return; }
+      ghost.sel = (ghost.sel + (k === "Period" ? 1 : -1) + n) % n;
+      paintGhostCalls();
+    };
+    if (!act) return;
+    e.preventDefault(); e.stopImmediatePropagation();  // not the walkthrough's ↑ / ↓, not the browser's zoom
+    act();
+  }, true);
+  addEventListener("keyup", (e) => {
+    if (!ghostCombo || (e.key !== "Control" && e.key !== "Shift")) return;
+    ghostCombo = false;
+    const used = ghostComboOther || ghostComboUsed;
+    ghostComboUsed = false;
+    if (!used && !typingNow()) ghost ? ghostOff() : ghostOn();
+  }, true);
+  addEventListener("blur", () => { ghostCombo = false; ghostComboUsed = false; });
 
   // Small Python highlighter for the side panel; returns one HTML string per line.
   const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self cls".split(" "));

@@ -224,11 +224,46 @@ Shift + arrows: `SCROLL_PANES` lists the panels they can scroll (`walk` = `#deta
 the first open one. A capturing `keydown` listener (Shift held, no Ctrl/Alt/Meta, focus not in a text field or
 on a grip) `scrollBy`s it: three lines for ↑ / ↓ (code: `.src-line` height; others 20px), four sideways; it
 records each element's first position per Shift press in `scrolledFrom`, and Shift `keyup` (no Shift left) or
-window `blur` puts them back at once (`scrollBack`; a smooth scroll gets cut short in `#detail`). Right
+window `blur` puts them back at once (`scrollBack`; a smooth scroll gets cut short in `#detail`). Ctrl
+(keydown `Control` with Shift held, `scrolledFrom` not empty) clears `scrolledFrom`, so the positions so far
+are kept (later scrolling records new start points); each element's first kept start goes into `keptFrom`.
+A double tap of Shift (a press under 300ms with no other key, then another press within 350ms of letting go:
+`shiftDownAt`, `shiftOther`, `lastTapUp`) runs `backToOrigin`: the code viewer goes to the current step (`side.seq`,
+or `side.lastSeq`, which `markSide` keeps for the same request while another file is open): `goStep` in the same
+file, else `await openSide(..., { nav: true, seq, node })`, then the line is centred at once and `scrollLeft` = 0.
+Other panels in `keptFrom` scroll back; `keptFrom` is cleared.
+
+Ghost (after the Shift + arrows code in app.js): `ghost = { file, line, stack, base, calls, sel }`. Ctrl + Shift
+toggles it on keyup when no other key was pressed while both were held (`ghostCombo`, `ghostComboOther`) and the
+press didn't keep a scroll (`ghostComboUsed`, set by the Ctrl-keeps-scroll branch); a Shift press with Ctrl held
+isn't a Shift tap. `ghostOn` starts on the current step's line (`currentStep()`) or the first line in view;
+`ghostOff` clears it and runs `toCurrentLine()` (shared with double tap Shift). A capturing window `keydown`
+(before the walkthrough's document listener, which it stops) handles ↑ / ↓ (`ghostMove`), swallows Ctrl + ↑ / ↓ (so the walkthrough's step over doesn't move the real step), Ctrl + `Equal` /
+`NumpadAdd` (`ghostInto`), Ctrl + `Minus` (`ghostOut`) and Ctrl + Shift + `Comma` / `Period` (choose a call),
+with `preventDefault` so the browser doesn't zoom. `paintGhost` (also called from `markSide`, so it survives
+re-renders) puts `.ghost-line` on `#src-<line>` when `ghost.file` is open and `body.ghost-on` on the page.
+`findGhostCalls` finds `name(` / `a.b(` in the line's text outside `.py-s` / `.py-c` (skipping keywords and
+`def` / `class` names), looks each up with `/definition` (cached in `ghostDefs`) and keeps `def` / `class`
+results; `paintGhostCalls` marks them with the CSS Custom Highlight API (`ghost-call`, `ghost-sel` for the
+selected one), so the line's DOM isn't touched. `ghostInto` pushes `{ file, line, base }` and opens the
+definition with `openSide(..., { nav: true, seq: null })`; `ghostOut` pops, or with an empty stack goes to
+`base`'s parent at `base.call_line` (`sideIdx().parents`). Colour: `--ghost` (#a33b2f).
+While it's on, `side.ghostChain` (the `callChain()` at the start) is what `callChain()` returns, so `paintStack`
+keeps the stacked callers and ghost moves only change the live (top) viewer; `ghostOff` clears it before going
+back to the current line. Double tap Shift is ignored while `ghost` is set. `#side-ghost` (a `span` next to
+`#side-tree-toggle`, `ICONS.ghost`, `pointer-events: none`) shows only under `body.ghost-on`, 16px so the bar keeps its height; so does the card's `.keys-pop-ghost`
+section (the ghost's keys). Its SVG wiggles
+(`ghost-wiggle`, still under `prefers-reduced-motion`). A scroll also hides `#keys-pop`.
+
+Code viewer gutter: inside `.side`, each `.src-line` / `.src-cmt`'s `.ln` is `position: sticky; left: 0`
+(`.seq-cell` scrolls with the code, under it), painted with the row's tint (`--row-bg`, set by `.ran` / `.target` / `.step`)
+over `var(--panel)` so code slides under it. The row's coloured left bar moves from the row's border (width 0
+there) to `.ln`'s, whose colour is `inherit`ed from the row, so it stays in place too. `#keys-pop` is 55% panel
+with a backdrop blur. Right
 Shift + / (`Slash`, `nextScrollPane`) moves to the next open pane; Right Shift + 1–5 (`Digit1`…; these are
 `KEYS` rows without a label, listed under "Moving around") call `pickScrollPane`, which runs `show()` (walk: the Walkthrough tab; claude: also blurs
 the text box so the arrows scroll) and waits for it to open. `flashPane` outlines the pick
-(`.scroll-pick`). The walkthrough's ↑ / ↓ handler ignores Shift, so they don't clash.
+(`.scroll-pick`; for the code viewer the box is `#side`, outlined by a `::after` frame on top of every stacked layer). The walkthrough's ↑ / ↓ handler ignores Shift, so they don't clash.
 
 ### Sections of app.js (search for the comment banners `// ----`)
 
@@ -344,7 +379,7 @@ viewer:
   collapsed `valHTML` tree; the short description only when nothing was recorded. Its "Other variables at this point"
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
   capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
-  `::before` glass layer (70% `--vals-bg`, black in both themes; the light theme gives `.side-vals` the dark theme's colour variables so its text reads on black) is `--glass-h` tall: the content's
+  `::before` glass layer (70% `--vals-bg` = `var(--panel)`, the shortcuts card's colour, in the theme's own text colours; the header is another 70% layer on top) is `--glass-h` tall: the content's
   height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver). A mask fades out the
   extra part at the bottom; the left edge is solid (no fade, no shadow). No separator line on the left edge. The sticky
   `.vals-head` is a flat 80% tint; no divider lines (header,

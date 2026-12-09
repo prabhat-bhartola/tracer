@@ -1003,12 +1003,8 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .top-fs + .top-toggle { margin-left: 4px; }
 
 /* variables panel over the code */
-/* black, in both themes (the light theme gives the panel the dark theme's text colours so it reads on black) */
-.side-main { --vals-bg: #000; }
-@media (prefers-color-scheme: light) {
-  .side-main .side-vals { --text: #e3e7ef; --muted: #8b93a6; --panel-2: #1d222c; --border: #2a303c; --accent: #7c95ff; --accent-soft: #1f2846;
-    --ok: #51cf66; --warn: #fcc419; --bad: #ff6b9a; --db: #b197fc; --kw: #8ea2ff; --str: #69db7c; --num: #ff8cb0; --ident: #c5b3ff; color: var(--text); }
-}
+/* the same colour as the shortcuts card: the panel colour at 70% (in either theme, with that theme's text) */
+.side-main { --vals-bg: var(--panel); }
 /* glass: the code behind shows through faintly (enough to tell what's there) without getting in the way of
    the values. It's a see-through tint, not a backdrop blur: the top code viewer is drawn at 95% opacity, and
    the browser's backdrop blur can't see into it, so a blur showed only the stacked viewer beneath. The glass
@@ -1023,7 +1019,7 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
   -webkit-mask-image: linear-gradient(#000 calc(100% / 1.25), transparent);
   mask-image: linear-gradient(#000 calc(100% / 1.25), transparent); }
 /* the header is a bit more solid; no divider lines in the panel (under the header, between sections) */
-.side-main .vals-head { z-index: 2; border-bottom: 0; background: color-mix(in srgb, var(--vals-bg) 80%, transparent); }
+.side-main .vals-head { z-index: 2; border-bottom: 0; background: color-mix(in srgb, var(--vals-bg) 70%, transparent); }
 .side-main .val-set { border-bottom: 0; }
 /* the reverse arrow on lines a call returned from (next to the call arrow when a line has both) */
 .ln .ret-ic { float: left; display: inline-flex; align-items: center; height: 1.55em; margin-left: 4px; color: var(--muted); opacity: .9; }
@@ -1061,7 +1057,8 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .aur-9 { --a1: 217 70 239;  --a2: 99 102 241;  --a3: 34 211 238; }  /* Nebula: magenta, indigo, cyan */
 /* the shortcuts card shown while Right Shift is held (closes when Shift is let go or a shortcut is used) */
 .keys-pop { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 80; min-width: 340px; padding: 12px 14px; border-radius: 10px;
-  background: var(--panel); border: 1px solid var(--border); box-shadow: 0 10px 34px rgb(0 0 0 / .35); color: var(--text); font-size: 13px; pointer-events: none; }
+  background: color-mix(in srgb, var(--panel) 55%, transparent); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--border); box-shadow: 0 10px 34px rgb(0 0 0 / .35); color: var(--text); font-size: 13px; pointer-events: none; }
 .keys-pop.hidden { display: none; }
 .keys-pop-title { font-weight: 600; margin-bottom: 8px; color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
 .keys-pop-row { display: flex; align-items: center; gap: 16px; padding: 4px 0; }
@@ -1088,3 +1085,34 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 /* the panel Shift + arrows now scrolls: a short outline when it's picked */
 .scroll-pick { animation: scroll-pick 1s ease-out; }
 @keyframes scroll-pick { 0%, 55% { outline: 2px solid var(--accent); outline-offset: -2px; } 100% { outline: 2px solid transparent; outline-offset: -2px; } }
+/* code viewer: the line number column stays put when the code scrolls sideways (step numbers scroll with
+   the code, under it). It's opaque
+   (the panel colour under the row's tint, --row-bg) so code slides underneath, and the row's coloured left
+   bar is drawn by the line number (border colour inherited from the row) so it stays too. */
+.src-line.ran { --row-bg: var(--ok-soft); }
+.src-line.target { --row-bg: var(--accent-soft); }
+.src-line.step { --row-bg: color-mix(in srgb, var(--accent) 22%, transparent); }
+.side .src-line, .side .src-cmt { border-left-width: 0; }
+.side .src-line > .ln, .side .src-cmt > .ln { position: sticky; left: 0; z-index: 1;
+  background: linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--panel); border-left: 3px solid; border-left-color: inherit; }
+/* the ghost: a maroon / brick line walking the code line by line (between maroon, red and brown), its calls
+   that can be gone into highlighted (the selected one filled) */
+:root { --ghost: #a33b2f; }
+.side .src-line.ghost-line { --row-bg: color-mix(in srgb, var(--ghost) 40%, transparent); background: var(--row-bg); border-left-color: var(--ghost); }
+.side .src-line.ghost-line > .ln { color: var(--text); font-weight: 600; }
+::highlight(ghost-call) { background-color: color-mix(in srgb, var(--ghost) 35%, transparent); text-decoration: underline; text-decoration-color: #ff8a73; }
+::highlight(ghost-sel) { background-color: var(--ghost); color: #fff; text-decoration: underline; text-decoration-color: #ffd0c4; }
+/* the code viewer picked for Shift + arrows: the outline goes round the whole viewer (every stacked layer),
+   drawn on top so no layer covers it */
+.side.scroll-pick { animation: none; }
+.side.scroll-pick::after { content: ""; position: absolute; inset: 0; z-index: 200; pointer-events: none; border: 2px solid var(--accent); animation: scroll-pick-frame 1s ease-out forwards; }
+@keyframes scroll-pick-frame { 0%, 55% { border-color: var(--accent); } 100% { border-color: transparent; } }
+/* the ghost icon next to the file explorer button while the ghost is on: just a sign (not a button), wiggling */
+.side-ghost { display: none; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; color: #ff8a73; pointer-events: none; }  /* smaller than the buttons: the bar doesn't grow */
+body.ghost-on .side-ghost { display: inline-flex; }
+.side-ghost svg { animation: ghost-wiggle 1.6s ease-in-out infinite; transform-origin: 50% 80%; }
+@keyframes ghost-wiggle { 0%, 100% { transform: rotate(0) translateY(0); } 25% { transform: rotate(-9deg) translateY(-1px); } 50% { transform: rotate(0) translateY(0); } 75% { transform: rotate(9deg) translateY(-1px); } }
+@media (prefers-reduced-motion: reduce) { .side-ghost svg { animation: none; } }
+/* the shortcuts card's "Ghost mode" section: only while the ghost is on */
+.keys-pop-ghost { display: none; }
+body.ghost-on .keys-pop-ghost { display: block; }
