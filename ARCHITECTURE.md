@@ -158,6 +158,7 @@ All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (c
 | `/requests/<id>/tree` | The project's file list for the explorer. |
 | `/requests/<id>/definition`, `/var`, `/open` | Go to definition; a variable's full values; open in VS Code. |
 | `/requests/<id>/ai`, `/walkthrough`, `/comments?file=`, `/table-summaries` | AI: function breakdown, walkthrough, code comments, table summaries (GET = cached, POST = write). |
+| `/requests/<id>/blame?file=&line=` | Who last changed one line (`App.blame`): `git -C <file's folder> blame --porcelain -L n,n -- <file>` on the file as it is on disk (args list, no shell, 10 s timeout), then `git show -s --format=%B` for the full message. Returns `{line, sha, author, time, summary, message, uncommitted}` (`uncommitted` when the sha is all zeros) or `{error}` (not a git repo, git missing, a new file). Only files `resolve_file` allows. |
 | `/requests/<id>/line-comments?file=` | Comments on single lines: GET = the file's saved ones; POST `{file, line, seq}` writes one (or reuses it), `{file, line, hide: true}` hides one. |
 | `/requests/<id>/ask`, `/ask/node`, `/chat`, `/chat/part` | Questions about a line (`/ask/node?file&line&seq`: the recorded call a code viewer line belongs to, read-only); whole-request chat and what each context part sends. |
 | `/requests/<id>/export.json`, `/export.md` | Exports. |
@@ -250,8 +251,8 @@ definition with `openSide(..., { nav: true, seq: null })`; `ghostOut` pops, or w
 While it's on, `side.ghostChain` (the `callChain()` at the start) is what `callChain()` returns, so `paintStack`
 keeps the stacked callers and ghost moves only change the live (top) viewer; `ghostOff` clears it before going
 back to the current line. Double tap Shift runs `ghostBack` instead of `backToOrigin` while `ghost` is set: reopens `ghost.file` if
-another file is showing, pops `ghost.jumps` (see below) and puts the ghost back on that entry's line with that entry's
-name highlight (`usesOf` again if it was another name), looks up that line's calls again, then centres the ghost's
+another file is showing, pops `ghost.jumps` (see below) and puts the ghost back on that entry's file, line, `base` and into /
+out `stack` (reopening the file if needed) with that entry's name highlight (`usesOf` again if it was another name), looks up that line's calls again, then centres the ghost's
 row and scrolls fully left; with `ghost.jumps` empty it only centres the ghost's row. Names: a Ctrl tap (`ctrlTap`, set on a Control keydown with no Shift / Alt / Meta, cleared by
 any other keydown, `mousedown` or `wheel`; acted on at the Control keyup unless the Ctrl + Shift combo is in
 progress) calls `ghostNextWord`: `namesIn` lists the ghost row's identifiers (not `PY_KEYWORDS`, not inside
@@ -263,12 +264,13 @@ and `ghost-word` (the rest, paler). Ctrl + ↑ / ↓ (`ghostWordStep`) move `cur
 took the ghost off `occ[cur]`, to the first use below / above the ghost's line; `showWordUse` moves the ghost there
 (`ghost.line`, `paintGhost`, `findGhostCalls`), centres the row and scrolls sideways to keep the name clear of the
 sticky gutter. Before the first jump of a Ctrl press (`ctrlJumped` false; reset on every Control keydown and
-keyup) it pushes `{ line, word: { text, i, cur } }`, where the ghost jumped from, on `ghost.jumps`, so the jumps
-of one press are one entry. `ghostShow(clear)` runs after every ghost move: plain ↑ / ↓ (`ghostMove`) pass `false`
-and keep `word` and `jumps`; `ghostOn` / `ghostInto` / `ghostOut` pass `true` and clear both. Esc clears `word` (`clearGhostWord`), only while there is one.
+keyup) it pushes `{ file, line, base, stack, word: { text, i, cur } }`, where the ghost jumped from, on
+`ghost.jumps`, so the jumps of one press are one entry. `ghostShow(keepWord)` runs after every ghost move (plain
+↑ / ↓, `ghostInto`, `ghostOut`, `ghostOn`) and clears `word`; `jumps` are never cleared by moves (only a new
+ghost starts empty), so the history survives going into and out of calls. `restoreGhost` passes `keepWord`. Esc clears `word` (`clearGhostWord`), only while there is one.
 
 The ghost is kept per request in localStorage `tracer.ghosts` (reqId -> `{ file, line, base, stack, chain, word:
-{ text, i, cur }, jumps }`, node ids for `base`, the stack's bases and the frozen `side.ghostChain`; the 50 most
+{ text, i, cur }, jumps }`, node ids for `base`, the stack's bases (also inside each jump) and the frozen `side.ghostChain`; the 50 most
 recently saved requests are kept). `saveGhost` runs from `paintGhostWord` (so on every paint), not while restoring or when `ghost.reqId` isn't the request in the viewer; `ghostOff` deletes the entry.
 `markSide` calls `ghostSync` before `paintGhost`: a ghost for another request is put away (`ghost = null`, still
 saved), and with no ghost a saved one for `side.reqId` is restored (`restoreGhost`): nodes are found by id in
@@ -280,11 +282,10 @@ and the restored ghost reopens its file on top, so ghost off still goes back to 
 looks the step up with `traceIndex(d)`, not `sideIdx()`, because `side.reqId` isn't the request yet at that point;
 before, the saved step never came back on a reload.) `#side-ghost` (a `span` next to
 `#side-tree-toggle`, `ICONS.ghost`, `pointer-events: none`) shows only under `body.ghost-on`, 16px so the bar keeps its height; so does the card's `.keys-pop-ghost`
-section (the ghost's keys). The icon is still (no animation). The values panel gets a big
-ghost instead: `body.ghost-on .side-main .side-vals::after`, a filled ghost (a data-URL SVG used as a `mask`,
-`contain`ed in the content box, 12px / 8% padding) painted in `--ghost` at 30%. It is as tall as the glass
-(`--glass-h`), so it fills the written part of the panel, scrolls with it and grows as sections open; `z-index: 0`
-puts it over the glass (`::before`) and under the content (`z-index: 1`) and the header (`2`). The right-hand backdrop glow has two copies:
+section (the ghost's keys). The icon is still (no animation). The values panel shows only a
+big ghost while the ghost is on: `body.ghost-on .side-main .side-vals > *` are hidden, the glass (`::before`) is a
+fixed 260px (instead of `--glass-h`), and `::after` draws a filled ghost (a data-URL SVG used as a `mask`,
+`contain`ed in its content box) in `--ghost` at 55%, 208px tall (the glass's solid part, above its fading 20%). The right-hand backdrop glow has two copies:
 `body::before` (still) and `#bg-flow` (a fixed `div`, first in `<body>`, 200vh tall, made of 100vh tiles with
 `repeat-y`; the Ember and Sunset glows are drawn again one tile up / down so the tiles join without a seam).
 `#bg-flow`'s colours are about twice as strong as the still copy's. `body.ghost-on` cross-fades them (opacity, 1.2s). `paintGhost` calls `bgFlow(on)`, which runs a rAF loop
@@ -433,6 +434,16 @@ viewer:
   without line numbers; cards insert the same rows so lines align. `commentsFor(key)` merges what to show
   above each line: the Comments toggle's comments, then line comments (`{t, line}`, with a ✕
   `[data-lc-hide]`), then `{t, busy}` placeholders; `cmtRowHTML` draws each.
+* **Blame** (`showBlame`, saved as `tracer.blame`, off at first; `#side-blame` in the toolbar next to Comments,
+  and Right Shift + B in `KEYS`): `paintBlame` runs at the end of `paintGhost`, so on every step and every ghost
+  move. `blameTarget()` is the ghost's line while the ghost is on (when its file is showing), else the current
+  step's line (when its file is showing). One `.src-blame` row (`blameRow`, a grid like `.src-cmt`, sticky empty
+  `.ln`, indented to the line's own indentation) is put just before that `.src-line`; `scrollTop` is adjusted on
+  insert and on removal (`removeBlameRow`) so the code doesn't move on screen. Answers from `/blame` are cached per
+  `reqId|file|line` in `blameCache` for the page's life; `blameAt` drops an answer that comes back after you moved
+  on. Text: `author · <age> · summary` (`blameAge`: minutes, hours, days, months, years), "You · Not committed
+  yet", or the error (dimmer, `.err`); the row's `title` has the short hash, date and full message. Comment rows
+  are still inserted right before the line, so they go between the blame row and the line.
 * **Line comments** (`lineCmts`, `lineBusy`, `/line-comments`): one shared `.lc-btn` is moved to the end of
   the hovered line's `.code` (mouseover on `#side-body`); clicking it posts `{file, line, seq}`
   (`writeLineComment`), a busy row shows until the answer comes. Loaded per file in `openSide`

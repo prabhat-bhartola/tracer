@@ -396,6 +396,46 @@ class App:
             return {"error": str(exc)}
         return found
 
+    def blame(self, req_id, rel, line):
+        """Who last changed one line of a project file, like GitLens: git blame of the file as it is on disk
+        (so uncommitted changes show as such), plus that commit's full message. {"error"} if there's no git
+        history for it (not a git repository, git missing, a new file...)."""
+        _, full = self.resolve_file(req_id, rel)
+        folder, name = os.path.split(full)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=10,
+                                  stdin=subprocess.DEVNULL)
+        try:
+            out = git("blame", "--porcelain", "-L", "%d,%d" % (line, line), "--", name)
+        except FileNotFoundError:
+            return {"error": "git isn't installed, so there's no blame to show."}
+        except subprocess.TimeoutExpired:
+            return {"error": "git blame took too long."}
+        if out.returncode != 0:
+            msg = (out.stderr or "").strip().splitlines()
+            return {"error": "No git history for this line" + (": " + msg[-1].replace("fatal: ", "") if msg else ".")}
+        lines = out.stdout.splitlines()
+        if not lines:
+            return {"error": "No git history for this line."}
+        sha = lines[0].split(" ")[0]
+        info = {}
+        for ln in lines[1:]:
+            if ln.startswith("\t"):
+                break
+            key, _, val = ln.partition(" ")
+            info[key] = val
+        res = {"line": line, "sha": sha, "uncommitted": set(sha) == {"0"}, "author": info.get("author", ""),
+               "time": int(info.get("author-time") or 0), "summary": info.get("summary", "")}
+        if not res["uncommitted"]:
+            try:
+                msg = git("show", "-s", "--format=%B", sha)
+                if msg.returncode == 0:
+                    res["message"] = msg.stdout.strip()
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
+        return res
+
     def open_in_editor(self, req_id, rel, line):
         _, full = self.resolve_file(req_id, rel)
         binary = os.environ.get("TRACER_CODE_BIN") or shutil.which("code") or (
@@ -692,6 +732,9 @@ def make_handler(app):
             m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/definition", path)
             if method == "GET" and m:
                 return self._send(200, app.definition(m.group(1), qs.get("file") or "", int(qs.get("line") or 1), qs.get("name") or ""))
+            m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/blame", path)
+            if method == "GET" and m:
+                return self._send(200, app.blame(m.group(1), qs.get("file") or "", max(1, int(qs.get("line") or 1))))
             m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/var", path)
             if method == "GET" and m:
                 return self._send(200, {"history": app.store.var_history(m.group(1), qs.get("node") or 0, qs.get("name") or "")})

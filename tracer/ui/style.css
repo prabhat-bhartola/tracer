@@ -890,6 +890,13 @@ body.ctrl-down .side-body .src-line .code { cursor: pointer; }
 .src.has-seq .src-cmt { grid-template-columns: var(--ln-w, 44px) var(--seq-w, 10ch) auto; }
 .src-cmt .code { white-space: pre-wrap; padding-left: var(--ind, 0); padding-right: 16px; color: color-mix(in srgb, var(--ok) 55%, var(--muted)); font-style: italic; line-height: 1.45; padding-top: 1px; padding-bottom: 1px; }
 .src-cmt .cmt-mark { font-style: normal; opacity: .7; }
+/* blame (like GitLens): a faint row above the line you're on, who last changed it, how long ago and why */
+.src-blame { display: grid; grid-template-columns: var(--ln-w, 44px) 6px auto; border-left: 3px solid transparent; user-select: none; }
+.src.has-seq .src-blame { grid-template-columns: var(--ln-w, 44px) var(--seq-w, 10ch) auto; }
+.src-blame .code { white-space: pre; padding-left: var(--ind, 0); padding-right: 16px; color: color-mix(in srgb, var(--muted) 85%, transparent); font-style: italic; opacity: .8; line-height: 1.45; cursor: default; }
+.src-blame .blame-ic { display: inline-flex; vertical-align: -3px; margin-right: 5px; opacity: .8; font-style: normal; }
+.src-blame .blame-ic svg { width: 13px; height: 13px; }
+.src-blame.err .code { opacity: .55; }
 .cmt-note { position: sticky; left: 0; padding: 6px 12px; font: 12.5px var(--sans, inherit); color: var(--muted); border-bottom: 1px solid var(--border); background: var(--panel-2); display: flex; align-items: center; gap: 8px; }
 .cmt-note button { padding: 2px 8px; font-size: 12px; }
 .src-cmt .cmt-text { display: block; max-width: min(96ch, calc(var(--cmt-w, 100vw) - var(--ln-w, 44px) - var(--seq-w, 10ch) - var(--ind, 0ch) - 26px)); }
@@ -1122,8 +1129,8 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .src-line.ran { --row-bg: var(--ok-soft); }
 .src-line.target { --row-bg: var(--accent-soft); }
 .src-line.step { --row-bg: color-mix(in srgb, var(--accent) 22%, transparent); }
-.side .src-line, .side .src-cmt { border-left-width: 0; }
-.side .src-line > .ln, .side .src-cmt > .ln { position: sticky; left: 0; z-index: 1;
+.side .src-line, .side .src-cmt, .side .src-blame { border-left-width: 0; }
+.side .src-line > .ln, .side .src-cmt > .ln, .side .src-blame > .ln { position: sticky; left: 0; z-index: 1;
   background: linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--panel); border-left: 3px solid; border-left-color: inherit; }
 /* the ghost: a maroon / brick line walking the code line by line (between maroon, red and brown), its calls
    that can be gone into highlighted (the selected one filled) */
@@ -1144,10 +1151,12 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .side-ghost { display: none; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; color: #ff8a73; pointer-events: none; }  /* smaller than the buttons: the bar doesn't grow */
 body.ghost-on .side-ghost { display: inline-flex; }
 /* the shortcuts card's "Ghost mode" section: only while the ghost is on */
-/* while the ghost is on, a big ghost sits on the debugger (values) panel's content, behind the text: filled, faint,
-   centred in the glass (the part of the panel with something written in it, --glass-h) and scrolling with it */
-body.ghost-on .side-main .side-vals::after { content: ""; position: absolute; top: 0; left: 0; right: 0; height: var(--glass-h, 0px);
-  z-index: 0; pointer-events: none; box-sizing: border-box; padding: 12px 8%; background: color-mix(in srgb, var(--ghost) 30%, transparent);
+/* while the ghost is on, the debugger (values) panel shows only a big ghost: its text is hidden, and the glass is a
+   fixed 260px with a filled ghost in it (the ghost walks source only, so there are no values to show) */
+body.ghost-on .side-main .side-vals > * { display: none !important; }
+body.ghost-on .side-main .side-vals::before { height: 260px; }
+body.ghost-on .side-main .side-vals::after { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 208px;
+  z-index: 0; pointer-events: none; box-sizing: border-box; padding: 24px 8% 8px; background: color-mix(in srgb, var(--ghost) 55%, transparent);
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M3.8 13.8V7.2a4.2 4.2 0 0 1 8.4 0v6.6l-1.4-1.1-1.4 1.1L8 12.7l-1.4 1.1-1.4-1.1zM5.5 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0zM8.7 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0z'/%3E%3C/svg%3E") center / contain no-repeat content-box; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M3.8 13.8V7.2a4.2 4.2 0 0 1 8.4 0v6.6l-1.4-1.1-1.4 1.1L8 12.7l-1.4 1.1-1.4-1.1zM5.5 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0zM8.7 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0z'/%3E%3C/svg%3E") center / contain no-repeat content-box; }
 .keys-pop-ghost { display: none; }
 body.ghost-on .keys-pop-ghost { display: block; }

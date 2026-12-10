@@ -89,6 +89,7 @@
     autoplay: svg('<rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6.5 5.6v4.8L10.4 8z" fill="currentColor"/>'),
     layers: svg('<path d="M8 2 14 5 8 8 2 5z"/><path d="M2 8l6 3 6-3M2 11l6 3 6-3"/>'),
     db: svg('<ellipse cx="8" cy="3.8" rx="5" ry="1.8"/><path d="M3 3.8v8.4c0 1 2.2 1.8 5 1.8s5-.8 5-1.8V3.8M3 8c0 1 2.2 1.8 5 1.8S13 9 13 8"/>'),
+    blame: svg('<circle cx="8" cy="8" r="2.6"/><path d="M1.5 8h3.9M10.6 8h3.9"/>'),
     comment: svg('<path d="M2.5 3.5c0-.6.4-1 1-1h9c.6 0 1 .4 1 1v6c0 .6-.4 1-1 1H7l-3 2.5V10.5h-.5c-.6 0-1-.4-1-1z"/><path d="M5 5.5h6M5 7.8h4"/>'),
     eye: svg('<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'),
   };
@@ -672,6 +673,80 @@
   // Shows the SQL the current line ran, with what came back. Opens from the SQL tab at the bottom, or by itself
   // on lines that ran SQL when "Auto SQL" is on; a panel that opened by itself closes again on the next line
   // without SQL.
+  // ---------------------------------------------------------------- blame: who last changed the line you're on
+  // Like GitLens: a faint row above the line you're on (the current step's, or the ghost's while it's on) says
+  // who last changed it, how long ago and the commit's message (hover: hash, date, full message); "You · Not
+  // committed yet" for changes not committed. On / off with the toolbar's blame button or Right Shift + B
+  // (remembered, off at first). The collector runs git blame for that one line (/blame); answers are kept for
+  // the page's life.
+  let showBlame = localStorage.getItem("tracer.blame") === "1";
+  const blameCache = new Map();  // "reqId|file|line" -> { sha, author, time, summary, message, uncommitted } or { error }
+  let blameRow = null, blameAt = "";
+  function blameTarget() {
+    if (side.part || !side.reqId || !side.file) return null;
+    if (ghost) return ghost.file === side.file ? { file: ghost.file, line: ghost.line } : null;
+    const st = side.seq && sideIdx()?.steps[side.seq];
+    return st && st.node.file === side.file ? { file: side.file, line: st.line } : null;
+  }
+  function blameAge(ts) {
+    const s = Math.max(0, Date.now() / 1000 - ts), n = (v, u) => `${v} ${u}${v === 1 ? "" : "s"} ago`;
+    if (s < 60) return "just now";
+    if (s < 3600) return n(Math.floor(s / 60), "minute");
+    if (s < 86400) return n(Math.floor(s / 3600), "hour");
+    if (s < 86400 * 30) return n(Math.floor(s / 86400), "day");
+    if (s < 86400 * 365) return n(Math.floor(s / (86400 * 30)), "month");
+    return n(Math.floor(s / (86400 * 365)), "year");
+  }
+  // take the row out, keeping the code below it where it is on screen
+  function removeBlameRow() {
+    if (!blameRow) return;
+    const body = $("#side-body"), next = blameRow.isConnected ? blameRow.nextElementSibling : null, y0 = next?.getBoundingClientRect().top;
+    blameRow.remove();
+    blameRow = null;
+    if (next && y0 != null) body.scrollTop += next.getBoundingClientRect().top - y0;
+  }
+  async function paintBlame() {
+    const t = showBlame ? blameTarget() : null, key = t ? `${side.reqId}|${t.file}|${t.line}` : "";
+    if (key && key === blameAt && blameRow?.isConnected) return;
+    removeBlameRow();
+    blameAt = key;
+    if (!t) return;
+    let b = blameCache.get(key);
+    if (!b) {
+      try { b = await api(`/api/requests/${side.reqId}/blame?` + qs({ file: t.file, line: t.line })); } catch (e) { b = { error: e.message }; }
+      blameCache.set(key, b);
+      if (blameAt !== key || blameRow) return;  // moved on (or drawn by a newer call) while git ran
+    }
+    const row = document.getElementById("src-" + t.line);
+    if (!row || side.file !== t.file) return;
+    const ind = (row.querySelector(".code")?.textContent.match(/^\s*/)?.[0].length) || 0;
+    const text = b.error ? b.error : b.uncommitted ? "You · Not committed yet" : `${b.author} · ${blameAge(b.time)} · ${b.summary}`;
+    const el = document.createElement("div");
+    el.className = "src-blame" + (b.error ? " err" : "");
+    el.title = b.error || b.uncommitted ? text : `${b.sha.slice(0, 8)} · ${b.author} · ${new Date(b.time * 1000).toLocaleString()}\n\n${b.message || b.summary}`;
+    el.innerHTML = `<span class="ln"></span><span class="seq-cell"></span><span class="code" style="--ind:${ind}ch"><span class="blame-ic">${ICONS.blame}</span>${esc(text)}</span>`;
+    const body = $("#side-body"), y0 = row.getBoundingClientRect().top;
+    row.before(el);
+    blameRow = el;
+    body.scrollTop += row.getBoundingClientRect().top - y0;  // the line stays where it was; the row takes the space above
+  }
+  function paintBlameBtn() {
+    const b = $("#side-blame");
+    b.setAttribute("aria-pressed", String(showBlame));
+    b.title = showBlame ? "On: who last changed the line you're on shows above it (git blame; click or Right Shift + B to turn off)"
+      : "Blame: show who last changed the line you're on, above it (git blame; Right Shift + B)";
+  }
+  function setBlame(on) {
+    showBlame = on;
+    localStorage.setItem("tracer.blame", on ? "1" : "0");
+    paintBlameBtn();
+    toast(on ? "Blame on" : "Blame off");
+    paintBlame();
+  }
+  $("#side-blame").innerHTML = ICONS.blame + "<span>Blame</span>";
+  paintBlameBtn();
+  $("#side-blame").onclick = () => setBlame(!showBlame);
+
   let sqlAuto = localStorage.getItem("tracer.sqlAuto") === "1";
   // shut: the line (file:line:step) whose panel you closed, so Auto SQL doesn't reopen it there at once
   const sqlp = { open: false, auto: false, shut: null };
@@ -1909,6 +1984,7 @@
         else if ($("#sqlp").classList.contains("hidden")) toast("Open a line in the code viewer to see its SQL.");
       }],
       ["Backslash", "\\", "Full screen on / off", () => $("#full-screen").click()],
+      ["KeyB", "B", "Blame on / off: who last changed the line you're on", () => setBlame(!showBlame)],
       // pick what Shift + arrows scroll (opening it if needed); listed under "Moving around"
       ...["walk", "code", "vals", "claude", "sql"].map((id, i) => ["Digit" + (i + 1), String(i + 1), null, () => pickScrollPane(id)]),
       ["Slash", "/", null, () => nextScrollPane()],
@@ -2146,6 +2222,7 @@
     if (row) row.classList.add("ghost-line");
     paintGhostCalls();
     paintGhostWord();  // (also saves the ghost)
+    paintBlame();  // the blame row follows the line you're on (the ghost's or the current step's)
   }
   // the calls on the ghost line: names followed by "(", outside strings and comments, that go to a project
   // function or class (looked up like go to definition)
@@ -2200,10 +2277,11 @@
   // ---- names: each tap of Ctrl (pressed and let go alone) highlights the next name on the ghost's line in yellow
   // (wrapping round), and every use of the same name in the file in a paler yellow. Ctrl + ↑ / ↓ then take the
   // ghost to the previous / next use (its line goes there too). The first jump of each Ctrl press saves where the
-  // ghost jumped from (its line and the name highlighted then) on ghost.jumps; double tap Shift takes the ghost
-  // back one press at a time, to the starting point. Plain ↑ / ↓ moves and Ctrl taps (other names) save nothing.
-  // Names: identifiers that aren't Python keywords, outside strings and comments. The highlight stays while the
-  // ghost moves line by line; going into or out of a call, ghost off or Esc clear it.
+  // ghost jumped from (its file, line, into / out history and the name highlighted then) on ghost.jumps; double
+  // tap Shift takes the ghost back one press at a time, to the starting point, even after going into or out of
+  // calls in between. Plain ↑ / ↓ moves, into / out and Ctrl taps (other names) save nothing.
+  // Names: identifiers that aren't Python keywords, outside strings and comments. Any other ghost move (↑ / ↓,
+  // into or out of a call), ghost off or Esc clear the highlight.
   const PY_KEYWORDS = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" "));
   function inStrOrCmt(code, i) { const n = textAt(code, i)?.node.parentElement; return !!n?.closest(".py-s, .py-c"); }
   function namesIn(code, only) {
@@ -2286,21 +2364,23 @@
       if (k < 0) k = d > 0 ? 0 : w.occ.length - 1;
     }
     if (!ctrlJumped) {  // the first jump of this Ctrl press: remember where it jumped from
-      ghost.jumps.push({ line: ghost.line, word: { text: w.text, i: w.i, cur: w.cur } });
+      ghost.jumps.push({ file: ghost.file, line: ghost.line, base: ghost.base, stack: ghost.stack.map((x) => ({ ...x })),
+        word: { text: w.text, i: w.i, cur: w.cur } });
       ctrlJumped = true;
     }
     showWordUse(k);
     toast(`${w.text}: ${k + 1} of ${w.occ.length} (line ${w.occ[k].line})`);
   }
   function clearGhostWord() { ghost.word = null; paintGhostWord(); }
-  // double tap Shift while the ghost is on: the ghost back to where its last Ctrl press of jumps started (the line,
-  // with the name that was highlighted then), one press per double tap; with none left, the code viewer back on
-  // the ghost's line
+  // double tap Shift while the ghost is on: the ghost back to where its last Ctrl press of jumps started (its file,
+  // line and into / out history, with the name that was highlighted then), one press per double tap; with none
+  // left, the code viewer back on the ghost's line
   async function ghostBack() {
-    if (ghost.file !== side.file) { await openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }); paintGhost(); }
     const e = ghost.jumps.pop();
+    if (e) Object.assign(ghost, { file: e.file || ghost.file, line: e.line, base: "base" in e ? e.base : ghost.base,
+      stack: (e.stack || ghost.stack).map((x) => ({ ...x })) });
+    if (ghost.file !== side.file) { await openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }); paintGhost(); }
     if (e) {
-      ghost.line = e.line;
       if (e.word) {
         const occ = ghost.word?.text === e.word.text ? ghost.word.occ : usesOf(e.word.text);
         ghost.word = occ.length ? { text: e.word.text, i: e.word.i || 0, occ, cur: Math.min(e.word.cur || 0, occ.length - 1) } : null;
@@ -2328,7 +2408,8 @@
       stack: ghost.stack.map((e) => ({ file: e.file, line: e.line, base: e.base?.id ?? null })),
       chain: (side.ghostChain || []).map((n) => n.id),
       word: ghost.word ? { text: ghost.word.text, i: ghost.word.i, cur: ghost.word.cur } : null,
-      jumps: ghost.jumps,
+      jumps: ghost.jumps.map((j) => ({ file: j.file, line: j.line, word: j.word, base: j.base?.id ?? null,
+        stack: (j.stack || []).map((x) => ({ file: x.file, line: x.line, base: x.base?.id ?? null })) })),
     };
     const ids = Object.keys(all);
     for (const id of ids.slice(0, Math.max(0, ids.length - GHOSTS_MAX))) delete all[id];
@@ -2351,7 +2432,9 @@
     try {
       const chain = (s.chain || []).map(findNode).filter(Boolean);
       side.ghostChain = chain.length ? chain : callChain();
-      ghost = { reqId, file: s.file, line: s.line, base: findNode(s.base), calls: [], sel: 0, word: null, jumps: Array.isArray(s.jumps) ? s.jumps : [],
+      ghost = { reqId, file: s.file, line: s.line, base: findNode(s.base), calls: [], sel: 0, word: null,
+        jumps: (Array.isArray(s.jumps) ? s.jumps : []).map((j) => ({ ...j, file: j.file || s.file, base: findNode(j.base),
+          stack: (j.stack || []).map((x) => ({ file: x.file, line: x.line, base: findNode(x.base) })) })),
         stack: (s.stack || []).map((e) => ({ file: e.file, line: e.line, base: findNode(e.base) })) };
       if (side.file !== s.file) await openSide(reqId, s.file, s.line, { nav: true, seq: null, node: null });
       if (ghost?.reqId !== reqId || side.reqId !== reqId) return;
@@ -2361,13 +2444,13 @@
       }
     } finally { ghostRestoring = false; }
     if (!ghost || ghost.reqId !== reqId) return;
-    ghostShow(false);
+    ghostShow(true);
     requestAnimationFrame(() => ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" }));
   }
-  // after the ghost moved; clear: it went into or out of a call (or just came on), so the name highlight and the
-  // jumps to go back through go (plain ↑ / ↓ moves keep them)
-  function ghostShow(clear) {
-    if (ghost && clear) { ghost.word = null; ghost.jumps = []; }
+  // after the ghost moved (↑ / ↓, into or out of a call, just came on): the name highlight goes, the jumps to
+  // go back through stay; keepWord: just restored, keep it
+  function ghostShow(keepWord) {
+    if (ghost && !keepWord) ghost.word = null;
     paintGhost();
     ghostRow()?.scrollIntoView({ block: "nearest", behavior: "auto" });
     if (ghost) { ghost.calls = []; findGhostCalls(); }
@@ -2383,7 +2466,7 @@
     }
     side.ghostChain = callChain();  // the stacked callers stay put; the ghost moves in the viewer on top
     ghost = { reqId: side.reqId, file: side.file, line, stack: [], base: cur && cur[1].node.file === side.file ? cur[1].node : null, calls: [], sel: 0, word: null, jumps: [] };
-    ghostShow(true);
+    ghostShow();
     toast("Ghost on");
   }
   async function ghostOff() {
@@ -2397,12 +2480,12 @@
     await toCurrentLine();
   }
   function ghostMove(d) {
-    if (ghost.file !== side.file) { openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }).then(() => ghostShow(false)); return; }
+    if (ghost.file !== side.file) { openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }).then(() => ghostShow()); return; }
     const last = document.querySelectorAll("#side-body .src-line").length;
     const line = Math.min(last, Math.max(1, ghost.line + d));
     if (line === ghost.line) return;
     ghost.line = line;
-    ghostShow(false);
+    ghostShow();
   }
   async function ghostInto() {
     const c = ghost.calls?.[ghost.sel];
@@ -2410,7 +2493,7 @@
     ghost.stack.push({ file: ghost.file, line: ghost.line, base: ghost.base });
     Object.assign(ghost, { file: c.def.file, line: c.def.line, base: null });
     await openSide(side.reqId, c.def.file, c.def.line, { nav: true, seq: null, node: null });
-    ghostShow(true);
+    ghostShow();
     toast(`Into ${c.name} → ${c.def.file}:${c.def.line}`);
   }
   async function ghostOut() {
@@ -2422,7 +2505,7 @@
     }
     Object.assign(ghost, { file: to.file, line: to.line, base: to.base });
     await openSide(side.reqId, to.file, to.line, { nav: true, seq: null, node: null });
-    ghostShow(true);
+    ghostShow();
     ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" });
   }
   // Ctrl + Shift on its own: on / off (when let go, so it doesn't fire while another key is part of the press)
