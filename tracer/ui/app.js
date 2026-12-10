@@ -354,12 +354,15 @@
     const names = new Map([...calls].map(([l, list]) => [l, new Set(list.flatMap(callNames))]));
     const lines = highlighted(key, "live", () => highlightPython(src.text, /\.py$/.test(file), names, fileVarNames(file)));
     const digits = String(idx ? idx.total : 0).length;
+    const ig = indentGuides(src.text);
     const box = document.createElement("div");
-    box.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:${lnWidth(lines.length, file)}">${lines.map((h, i) => {
-      const n = i + 1;
-      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${lineIcons(calls, rets, n)}${n}</span><span class="seq-cell"></span><span class="code">${h || " "}</span></div>`;
+    box.innerHTML = `<div class="src${seqs ? " has-seq" : ""}" style="--seq-w:${digits * 2 + 6}ch;--ln-w:${lnWidth(lines.length, file)};--igu:${ig.unit}">${lines.map((h, i) => {
+      const n = i + 1, g = Math.floor((ig.ind[i] || 0) / ig.unit);
+      return `<div class="src-line${ran[n] ? " ran" : ""}${calls.has(n) ? " has-call" : ""}" id="src-${n}" data-line="${n}"><span class="ln">${lineIcons(calls, rets, n)}${n}</span><span class="seq-cell"></span><span class="code"${g ? ` style="--ig:${g}"` : ""}>${h || " "}</span></div>`;
     }).join("")}</div>`;
-    return box.firstElementChild;
+    const el = box.firstElementChild;
+    el._ind = ig.ind; el._unit = ig.unit;
+    return el;
   }
   // Fill a drawn (not shown) file's step numbers and fit their column ahead of time, while the browser is
   // idle, so showing it only has to mark the current step. Measured in a hidden box as wide as the code view.
@@ -760,6 +763,71 @@
   $("#side-blame").innerHTML = ICONS.blame + "<span>Blame</span>";
   paintBlameBtn();
   $("#side-blame").onclick = () => setBlame(!showBlame);
+
+  // ---------------------------------------------------------------- indent lines (Right Shift + ;)
+  // Thin vertical lines at each indent level in the code viewer, like the thread lines of nested comments,
+  // so you can see what's inside what. The lines of the blocks around the line you're on (the current
+  // step's or the ghost's) are brighter. Off at first; remembered.
+  let showGuides = localStorage.getItem("tracer.guides") === "1";
+  // each line's indent in spaces (a blank line takes the smaller of the lines around it) and the file's
+  // indent step (the most common increase from one line to a deeper one; 4 if there's none)
+  function indentGuides(text) {
+    const rows = String(text || "").split("\n");
+    const raw = rows.map((l) => (l.trim() ? l.match(/^ */)[0].length : -1));
+    const ind = raw.slice(), counts = new Map();
+    let prev = 0;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] < 0) continue;
+      if (raw[i] > prev) counts.set(raw[i] - prev, (counts.get(raw[i] - prev) || 0) + 1);
+      prev = raw[i];
+    }
+    const unit = [...counts].filter(([d]) => d >= 2 && d <= 8).sort((a, b) => b[1] - a[1])[0]?.[0] || 4;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] >= 0) continue;
+      let a = i - 1; while (a >= 0 && raw[a] < 0) a--;
+      let b = i + 1; while (b < raw.length && raw[b] < 0) b++;
+      ind[i] = Math.min(a >= 0 ? raw[a] : 0, b < raw.length ? raw[b] : 0);
+    }
+    return { ind, unit };
+  }
+  let guidesLit = [];  // .code elements whose brighter lines are set
+  function paintGuides() {
+    for (const c of guidesLit) c.style.removeProperty("--iga");
+    guidesLit = [];
+    $("#side").classList.toggle("guides", showGuides);
+    const t = showGuides ? blameTarget() : null;
+    const src = t && document.getElementById("src-" + t.line)?.closest(".src");
+    if (!src?._ind) return;
+    const ind = src._ind, unit = src._unit, n = ind.length, rows = src.querySelectorAll(":scope > .src-line");
+    // the blocks around the line: each header above it with a smaller indent than the last, out to the left
+    const lit = new Map();  // row index -> indent levels to brighten
+    let lim = ind[t.line - 1] ?? 0;
+    for (let h = t.line - 2; h >= 0 && lim > 0; h--) {
+      const raw = ind[h];
+      if (raw >= lim || !(rows[h]?.querySelector(".code")?.textContent.trim())) continue;
+      lim = raw;
+      let end = h + 1;
+      while (end < n && (ind[end] > raw || !rows[end]?.querySelector(".code")?.textContent.trim())) end++;
+      while (end - 1 > h && !rows[end - 1]?.querySelector(".code")?.textContent.trim()) end--;  // not the blank lines after it
+      for (let i = h + 1; i < end; i++) (lit.get(i) || lit.set(i, []).get(i)).push(raw / unit);
+    }
+    for (const [i, levels] of lit) {
+      const c = rows[i]?.querySelector(".code");
+      if (!c) continue;
+      const stops = levels.sort((a, b) => a - b).map((k) => {
+        const x = `calc(${k * unit}ch + var(--ig-x))`;
+        return `transparent ${x}, var(--ig-on) ${x}, var(--ig-on) calc(${k * unit}ch + var(--ig-x) + 1px), transparent calc(${k * unit}ch + var(--ig-x) + 1px)`;
+      });
+      c.style.setProperty("--iga", `linear-gradient(to right, ${stops.join(", ")})`);
+      guidesLit.push(c);
+    }
+  }
+  function setGuides(on) {
+    showGuides = on;
+    localStorage.setItem("tracer.guides", on ? "1" : "0");
+    toast(on ? "Indent lines on" : "Indent lines off");
+    paintGuides();
+  }
 
   let sqlAuto = localStorage.getItem("tracer.sqlAuto") === "1";
   // shut: the line (file:line:step) whose panel you closed, so Auto SQL doesn't reopen it there at once
@@ -1999,6 +2067,7 @@
       }],
       ["Backslash", "\\", "Full screen on / off", () => $("#full-screen").click()],
       ["KeyB", "B", "Blame on / off: who last changed the line you're on", () => setBlame(!showBlame)],
+      ["Semicolon", ";", "Indent lines on / off (the blocks around your line are brighter)", () => setGuides(!showGuides)],
       // pick what Shift + arrows scroll (opening it if needed); listed under "Moving around"
       ...["walk", "code", "vals", "claude", "sql"].map((id, i) => ["Digit" + (i + 1), String(i + 1), null, () => pickScrollPane(id)]),
       ["Slash", "/", null, () => nextScrollPane()],
@@ -2103,11 +2172,16 @@
     clearTimeout(b._pickT); b._pickT = setTimeout(() => b.classList.remove("scroll-pick"), 1000);
   }
   function setScrollTarget(p) { scrollTarget = p.id; localStorage.setItem("tracer.scrollTarget", p.id); flashPane(p); }
-  // Right Shift + /: the next open panel
+  // Right Shift + /: the first press of each Right Shift hold outlines the panel the arrows move now (so you
+  // see where you are); each further press while Right Shift is still held moves on to the next open panel
+  let slashThisHold = false;
   function nextScrollPane() {
     const open = SCROLL_PANES.filter((p) => p.open());
     if (!open.length) { toast("Nothing open to scroll."); return; }
-    setScrollTarget(open[(open.indexOf(scrollPane()) + 1) % open.length]);
+    const cur = scrollPane();
+    if (!slashThisHold && cur) { slashThisHold = true; setScrollTarget(cur); return; }
+    slashThisHold = true;
+    setScrollTarget(open[(open.indexOf(cur) + 1) % open.length]);
   }
   async function pickScrollPane(id) {
     const p = SCROLL_PANES.find((x) => x.id === id);
@@ -2156,6 +2230,7 @@
     if (e.key === "Shift") {
       if (e.code === "ShiftRight") rightShift = true;
       if (e.repeat) return;
+      if (e.code === "ShiftRight") slashThisHold = false;  // a new Right Shift hold: Right Shift + / starts from the current panel
       if (performance.now() - lastTapUp < 350) { lastTapUp = 0; ghost ? ghostBack() : backToOrigin(); }  // the ghost: back to its line
       shiftDownAt = performance.now(); shiftOther = e.ctrlKey || e.metaKey;  // Ctrl + Shift isn't a tap of Shift
       return;
@@ -2240,6 +2315,7 @@
     paintGhostCalls();
     paintGhostWord();  // (also saves the ghost)
     paintBlame();  // the blame row follows the line you're on (the ghost's or the current step's)
+    paintGuides();  // so do the brighter indent lines
   }
   // the calls on the ghost line: names followed by "(", outside strings and comments, that go to a project
   // function or class (looked up like go to definition)
@@ -2527,6 +2603,15 @@
   }
   // Ctrl + Shift on its own: on / off (when let go, so it doesn't fire while another key is part of the press)
   let ghostCombo = false, ghostComboOther = false;
+  // Plain ↑ / ↓ in the Claude text box move the ghost / walkthrough (the debug line) like anywhere else,
+  // unless the cursor can still go up (↑) or down (↓) a line inside a message of several lines.
+  function arrowFromAsk(e) {
+    const t = $("#ask-input");
+    if (document.activeElement !== t || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return false;
+    if (e.key === "ArrowUp") return !t.value.slice(0, t.selectionStart).includes("\n");
+    if (e.key === "ArrowDown") return !t.value.slice(t.selectionEnd).includes("\n");
+    return false;
+  }
   let ctrlTap = false;  // Ctrl pressed alone (nothing else before it's let go): next name, while the ghost is on
   let ctrlJumped = false;  // this Ctrl press has jumped already (its starting place is saved on ghost.jumps)
   addEventListener("keydown", (e) => {
@@ -2538,7 +2623,7 @@
       return;
     }
     if (ghostCombo) ghostComboOther = true;
-    if (!ghost || typingNow() || e.altKey || e.metaKey) return;
+    if (!ghost || (typingNow() && !arrowFromAsk(e)) || e.altKey || e.metaKey) return;
     const k = e.code;
     let act = null;
     if (!e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => ghostMove(e.key === "ArrowDown" ? 1 : -1);
@@ -4231,7 +4316,7 @@
   document.addEventListener("keydown", (e) => {
     const d = state.detail;
     const arrow = e.key === "ArrowDown" || e.key === "ArrowUp";  // Ctrl+↑ / ↓ step over calls
-    if (state.tab !== "walk" || !d || !$("#walk-bar") || typing(e) || ((e.ctrlKey || e.metaKey) && !arrow) || e.altKey) return;
+    if (state.tab !== "walk" || !d || !$("#walk-bar") || (typing(e) && !(arrow && arrowFromAsk(e))) || ((e.ctrlKey || e.metaKey) && !arrow) || e.altKey) return;
     if (e.key === " " || e.code === "Space") {
       e.preventDefault(); e.stopPropagation();
       if (e.repeat || spaceDown) return;

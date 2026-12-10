@@ -304,7 +304,9 @@ both are styled). The horizontal thumb is transparent except under `.hscroll`, w
 passive `scroll` listener next to the line-comment buttons) adds for 900 ms after `scrollLeft` changes, so
 vertical scrolling never shows it. `#keys-pop` is 55% panel
 with a backdrop blur. Right
-Shift + / (`Slash`, `nextScrollPane`) moves to the next open pane; Right Shift + 1–5 (`Digit1`…; these are
+Shift + / (`Slash`, `nextScrollPane`): the first press of a Right Shift hold (`slashThisHold`, reset on a
+non-repeat `ShiftRight` keydown in the scroll listener) only re-picks and outlines the current pane
+(`scrollPane()`); later presses in the same hold move to the next open pane; Right Shift + 1–5 (`Digit1`…; these are
 `KEYS` rows without a label, listed under "Moving around") call `pickScrollPane`, which runs `show()` (walk: the Walkthrough tab; claude: also blurs
 the text box so the arrows scroll; Right Shift + arrows also scroll from inside `#ask-input` (`rightShift`,
 set on `ShiftRight` keydown in the scroll listener and cleared on its keyup or `blur`; left Shift + arrows still
@@ -425,7 +427,7 @@ viewer:
   collapsed `valHTML` tree; the short description only when nothing was recorded. Its "Other variables at this point"
   `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
   capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
-  `::before` glass layer (70% `--vals-bg` = `var(--panel)`, the shortcuts card's colour, in the theme's own text colours; the header is another 70% layer on top) is `--glass-h` tall: the content's
+  `::before` glass layer (85% `--vals-bg` = `var(--panel)`, the shortcuts card's colour, in the theme's own text colours; the header is another 85% layer on top) is `--glass-h` tall: the content's
   height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver). A mask fades out the
   extra part at the bottom; the left edge is solid (no fade, no shadow). No separator line on the left edge. The sticky
   `.vals-head` is a flat 80% tint; no divider lines (header,
@@ -459,6 +461,19 @@ viewer:
   node, then `ask` is filled like `openAsk` (key `code:<node>:<line>`, the walkthrough's explanation of that
   node + line if there is one, else `src`, the code line, is shown in the header) and `showAsk("line")`.
   Answers are stored per (node, line), so a code line and the walkthrough line for it share them.
+  `arrowFromAsk(e)`: plain ↑ / ↓ with focus in `#ask-input` count as not typing for the ghost's keydown
+  listener and the walkthrough's (so they move the ghost / step the walkthrough), unless there's a `\n` before
+  the caret (↑) or after it (↓), so the caret can still move between lines of a longer message.
+  **Indent lines** (`showGuides`, `tracer.guides`, Right Shift + ; = `Semicolon` in `KEYS`, `setGuides`):
+  `buildSrc` runs `indentGuides(text)`: each line's leading spaces (a blank line takes the smaller of the
+  non-blank lines around it) and the file's indent step (the most common increase, 2–8, else 4), stored as
+  `--igu` on `.src`, `--ig` (steps) on each `.code`, and `_ind` / `_unit` on the `.src` element. With
+  `.side.guides`, `.code` draws a `repeating-linear-gradient` 1px line every step, sized to `--ig` steps,
+  `--ig-x` (half a character) in. `paintGuides` (end of `paintGhost`, next to `paintBlame`, same
+  `blameTarget()`) walks up from the line to each header with a smaller indent, takes its block (to the
+  last non-blank line still deeper) and sets `--iga` on those rows' `.code`: one `linear-gradient` with a
+  brighter (`--ig-on`) 1px stop per enclosing level, drawn over the faint lines; rows it set are kept in
+  `guidesLit` and cleared on the next paint.
   **Right Shift + ,** (the `Comma` entry in `KEYS`) calls `askAboutCurrentLine`: `blameTarget()` gives the
   current step's line or the ghost's (same rule as blame); if that line's `#src-<n>` row is showing for
   `state.detail`, it goes through `askAboutCodeLine` (which now returns true when it opened the tab), else, or
