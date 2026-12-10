@@ -430,8 +430,11 @@ viewer:
   re-renders on a new step while it's open. So opening the column always shows the current step.
   "Other variables at this point" fetch each variable's full history (`/var`, cached in `side.valCache`)
   and show the value it had before the line (`setsBefore`: 1 for an argument plus earlier sets) as a
-  collapsed `valHTML` tree; the short description only when nothing was recorded. Its "Other variables at this point"
-  `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`), updated by a
+  `valHTML` tree; the short description only when nothing was recorded. `valHTML` renders every level open
+  (`<details open>`), and every entry of a name's history (`.val-set`) is open too, so all values show in full
+  by default; each can still be folded by hand until the next render. Its "Other variables at this point"
+  `<details class="vals-others">` keeps its open state in `othersOpen` (`tracer.valsOthers`, open unless it was
+  closed), updated by a
   capturing `toggle` listener. Over the code the panel itself is transparent (and `pointer-events: none`, its children `auto`); a
   `::before` glass layer (85% `--vals-bg` = `var(--panel)`, the shortcuts card's colour, in the theme's own text colours; the header is another 85% layer on top) is `--glass-h` tall: the content's
   height × 1.25, kept current by `fitValsGlass` (ResizeObserver + MutationObserver). A mask fades out the

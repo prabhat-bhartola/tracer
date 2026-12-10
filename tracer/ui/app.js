@@ -1573,7 +1573,7 @@
     if (short) hist = (c.vars.get(v.name) || []).map(([line, value]) => ({ line, value: { t: "", v: String(value) } }));
     const list = [...hist].reverse();  // latest first
     $("#vals-list").innerHTML = (short ? `<div class="vals-empty" style="padding:8px 10px">${node.values_truncated ? "This request hit the size limit for full values, so" : "This trace was recorded before full values were captured, so"} only short descriptions are shown. Call the endpoint again to get full values.</div>` : "") +
-      list.map((h, k) => `<details class="val-set"${k === 0 ? " open" : ""}><summary>${k === 0 ? "<b>Latest</b> · " : ""}${h.line === node.line ? `passed in (line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>)` : `set on line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>`}${list.length > 1 ? ` · ${list.length - k} of ${list.length}` : ""}</summary><div class="vt">${valHTML(h.value, null, 0)}</div></details>`).join("");
+      list.map((h, k) => `<details class="val-set" open><summary>${k === 0 ? "<b>Latest</b> · " : ""}${h.line === node.line ? `passed in (line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>)` : `set on line <button type="button" class="goto-line" data-line="${h.line}">${h.line}</button>`}${list.length > 1 ? ` · ${list.length - k} of ${list.length}` : ""}</summary><div class="vt">${valHTML(h.value, null, 0)}</div></details>`).join("");
   }
 
   // While the walkthrough plays: what the current line changed (full values when recorded), and the other
@@ -1617,13 +1617,13 @@
         try { const hist = side.valCache[key] || (side.valCache[key] = (await api(`/api/requests/${side.reqId}/var?` + qs({ node: node.id, name }))).history); full = hist[setsBefore(name) - 1]?.value || null; }
         catch { full = null; }
       }
-      return valHTML(full || { t: "", v: String(short) }, name, 2);  // collapsed: one line each until opened
+      return valHTML(full || { t: "", v: String(short) }, name, 0);
     }));
     if (side.stepVals !== sv) return;
     list.innerHTML += rows.join("") + (others.length ? `<details class="val-set vals-others"${othersOpen ? " open" : ""}><summary>Other variables at this point (${others.length})</summary><div class="vt">${otherRows.join("")}</div></details>` : "");
   }
 
-  // A captured value as an expandable tree. Scalars: {t, v}; lists: {t, n, c, more}; dicts/objects: {t, n, e, more, pk}.
+  // A captured value as a tree, every level open (each can still be folded by hand). Scalars: {t, v}; lists: {t, n, c, more}; dicts/objects: {t, n, e, more, pk}.
   function valHTML(x, key, depth) {
     const k = key == null ? "" : `<span class="k">${esc(key)}</span>: `;
     if (!x || typeof x !== "object") return `<div class="row">${k}<span class="sv">${esc(String(x))}</span></div>`;
@@ -1635,7 +1635,7 @@
     }
     const label = `${esc(x.t)}${x.pk != null ? ` pk=${esc(x.pk)}` : ""} <span class="ty">(${x.n} ${x.c ? "item" : "field"}${x.n === 1 ? "" : "s"})</span>`;
     const more = x.more ? `<div class="more">… +${x.more} more (size limit)</div>` : "";
-    return `<details${depth < 2 ? " open" : ""}><summary>${k}${label}</summary><div>${kids.map(([kk, y]) => valHTML(y, kk, depth + 1)).join("") || '<div class="more">empty</div>'}${more}</div></details>`;
+    return `<details open><summary>${k}${label}</summary><div>${kids.map(([kk, y]) => valHTML(y, kk, depth + 1)).join("") || '<div class="more">empty</div>'}${more}</div></details>`;
   }
 
   // The glass behind the values (CSS ::before) is as tall as what's written in the panel plus 25%; kept up
@@ -1655,7 +1655,7 @@
     new MutationObserver(queue).observe(box, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["open"] });
   })();
   // "Other variables at this point" stays open or closed across steps until you change it (remembered)
-  let othersOpen = localStorage.getItem("tracer.valsOthers") === "1";
+  let othersOpen = localStorage.getItem("tracer.valsOthers") !== "0";  // open unless you closed it
   $("#side-vals").addEventListener("toggle", (e) => {
     if (!e.target.classList?.contains("vals-others")) return;
     othersOpen = e.target.open;

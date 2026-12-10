@@ -92,7 +92,8 @@ README.md says what Tracer does. ARCHITECTURE.md says how it works. This file sa
   - There's a left fade with no blur, no line on its left edge and no divider lines inside it.
 - Values are never shortened with `…`; show everything. (2026-12-09)
 - Values are always loaded, so opening the panel shows the current line straight away. (2026-12-09)
-- The "other variables" list stays open or closed as you step, until you change it. (2026-12-09)
+- Every value is open by default, at every level, including older values and the "other variables" list. You can still fold them by hand. (2026-12-10)
+- The "other variables" list is open at first, and stays open or closed as you step until you change it. (2026-12-09, 2026-12-10)
 
 ## Walkthrough and play
 - The walkthrough and the code viewer move one code line at a time, in sync with each other. Play must not jump back and forth. (2026-12-08)
