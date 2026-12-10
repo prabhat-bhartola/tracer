@@ -212,9 +212,9 @@ controls: the values toggle (opening the code panel first via `#side-tab` if it'
 values on), `#list-expand` / `#list-collapse`, `#side-tab` / `#side-close`, `#ask-tab` / `#ask-close`,
 `#sql-tab` / `#sqlp-close` (opening the code panel first and waiting for `#sql-tab`), `#full-screen`. A hit calls `stopImmediatePropagation`, so Right Shift + `,` / `.` don't also reach the
 walkthrough's speed keys (which, being later capturing listeners on `document`, now answer left Shift only). Codes, not keys,
-so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored, and so is anything
-while focus is in an input, textarea, select or contenteditable, except `Comma` in `#ask-input` (so the
-shortcut can close the Claude panel it opened and focused). Pressing `ShiftRight` (not a repeat) starts a
+so the shifted characters don't matter; left Shift and Ctrl/Alt/Meta combos are ignored. They run with focus
+in a text box too (input, textarea, contenteditable), and `preventDefault` keeps the character from being typed;
+left Shift never sets `held`, so left Shift + any of these keys still types its character there. Pressing `ShiftRight` (not a repeat) starts a
 500ms timer that shows `#keys-pop` (built from the same `KEYS` table, plus a fixed "Moving around" list of the keys handled elsewhere: step over and Shift + arrows; `MOD_KEY` shows ⌘ on a Mac); any other key, a shortcut included,
 cancels the timer so it never shows after a shortcut. Using a shortcut, releasing Shift or window `blur`
 hides it.
@@ -306,7 +306,9 @@ vertical scrolling never shows it. `#keys-pop` is 55% panel
 with a backdrop blur. Right
 Shift + / (`Slash`, `nextScrollPane`) moves to the next open pane; Right Shift + 1–5 (`Digit1`…; these are
 `KEYS` rows without a label, listed under "Moving around") call `pickScrollPane`, which runs `show()` (walk: the Walkthrough tab; claude: also blurs
-the text box so the arrows scroll) and waits for it to open. `flashPane` outlines the pick
+the text box so the arrows scroll; Right Shift + arrows also scroll from inside `#ask-input` (`rightShift`,
+set on `ShiftRight` keydown in the scroll listener and cleared on its keyup or `blur`; left Shift + arrows still
+select text there)) and waits for it to open. `flashPane` outlines the pick
 (`.scroll-pick`; for the code viewer the box is `#side`, outlined by a `::after` frame on top of every stacked layer). The walkthrough's ↑ / ↓ handler ignores Shift, so they don't clash.
 
 ### Sections of app.js (search for the comment banners `// ----`)
@@ -457,6 +459,18 @@ viewer:
   node, then `ask` is filled like `openAsk` (key `code:<node>:<line>`, the walkthrough's explanation of that
   node + line if there is one, else `src`, the code line, is shown in the header) and `showAsk("line")`.
   Answers are stored per (node, line), so a code line and the walkthrough line for it share them.
+  **Right Shift + ,** (the `Comma` entry in `KEYS`) calls `askAboutCurrentLine`: `blameTarget()` gives the
+  current step's line or the ghost's (same rule as blame); if that line's `#src-<n>` row is showing for
+  `state.detail`, it goes through `askAboutCodeLine` (which now returns true when it opened the tab), else, or
+  if `/ask/node` finds no call, `openChat` (the whole-request tab). With the panel open it closes it.
+  On the collector, `Asks.ask` finds the node together with its ancestors (`chain`, outermost first) and
+  `build_ask_input` adds, after `</call>`, a `<class>` block (`_class_context`: the innermost `ClassDef` around
+  the function, its decorators and header plus the body statements that aren't methods, up to
+  `ASK_CLASS_LINES`, and the method names with lines) and a `<callers>` block (up to `ASK_CALLERS`, nearest
+  first: each caller's args and the lines `ASK_CALLER_WINDOW` either side of the call site, marked `>>`;
+  `_call_site` takes the caller's last `seq` entry before the child's first step number). `ASK_PROMPT` tells
+  Claude to trace names from elsewhere (like `self.context`) through these and to use Django/DRF knowledge,
+  saying so, for unrecorded framework code.
   Neither button is put on an empty line (no text in its `.code`); hovering one takes them off the line before.
   **Shift + C** (a capture `keydown` listener after the ghost section; either Shift, not while typing or
   with Ctrl / Alt / Meta) calls `writeLineComment` for the ghost's line (`ghost.file` / `ghost.line`; refused

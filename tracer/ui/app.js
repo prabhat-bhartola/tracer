@@ -1985,9 +1985,9 @@
       }],
       ["BracketLeft", "[", "Show / hide the request list", () => (document.body.classList.contains("list-collapsed") ? $("#list-expand") : $("#list-collapse")).click()],
       ["BracketRight", "]", "Open / close the code viewer", () => (sideHidden() ? $("#side-tab") : $("#side-close")).click()],
-      ["Comma", ",", "Open / close the Claude panel", () => {
+      ["Comma", ",", "Open / close the Claude panel (on the current line, or the ghost's, when the code viewer shows one)", () => {
         if (!$("#ask").classList.contains("hidden")) $("#ask-close").click();
-        else if (state.detail) $("#ask-tab").click();
+        else if (state.detail) askAboutCurrentLine();
         else toast("Open a request to chat with Claude about it.");
       }],
       ["Period", ".", "Open / close the SQL panel", async () => {
@@ -2049,9 +2049,8 @@
       clearTimeout(timer); timer = 0; // another key while holding: don't pop the card up later
       if (!held || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
       const hit = KEYS.find(([code]) => code === e.code);
-      // In a text box only Right Shift + , works, from the Claude box, so it can close the panel it opened
-      // (type < there with left Shift); elsewhere the keys type as usual.
-      if (!hit || (typing() && !(e.code === "Comma" && document.activeElement === $("#ask-input")))) return;
+      // These run in text boxes too, instead of typing the character (type it with left Shift there).
+      if (!hit) return;
       e.preventDefault();
       e.stopImmediatePropagation();  // Right Shift + , / . aren't the walkthrough's speed keys (left Shift + < / > are)
       if (!e.repeat) hit[3]();
@@ -2123,7 +2122,7 @@
   // double tap Shift: the code viewer goes back to the current step's line, however you got away from it
   // (scrolling, another file, go to definition), scrolled fully left; other panels go back to where they
   // were before the moves you kept (keptFrom)
-  let shiftDownAt = 0, shiftOther = false, lastTapUp = 0;
+  let shiftDownAt = 0, shiftOther = false, lastTapUp = 0, rightShift = false;
   const backToOrigin = async () => {
     const body = $("#side-body"), toLine = !sideIsHidden() && currentStep();
     let moved = false;
@@ -2155,6 +2154,7 @@
     // Ctrl while Shift is held, after scrolling: keep the new position (letting go of Shift won't move it
     // back). Only for what was scrolled so far; scroll again and it goes back unless Ctrl is pressed again.
     if (e.key === "Shift") {
+      if (e.code === "ShiftRight") rightShift = true;
       if (e.repeat) return;
       if (performance.now() - lastTapUp < 350) { lastTapUp = 0; ghost ? ghostBack() : backToOrigin(); }  // the ghost: back to its line
       shiftDownAt = performance.now(); shiftOther = e.ctrlKey || e.metaKey;  // Ctrl + Shift isn't a tap of Shift
@@ -2168,7 +2168,9 @@
       toast("Kept here: letting go of Shift won't scroll back (double tap Shift to go back to where you started).");
       return;
     }
-    if (!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || typingNow()) return;
+    // In the Claude text box, Right Shift + arrows scroll too (left Shift + arrows still select text there).
+    const inAsk = rightShift && document.activeElement === $("#ask-input");
+    if (!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || (typingNow() && !inAsk)) return;
     const dir = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
     const p = dir && scrollPane();
     if (!p) return;
@@ -2188,10 +2190,11 @@
   };
   addEventListener("keyup", (e) => {
     if (e.key !== "Shift") return;
+    if (e.code === "ShiftRight" || !e.shiftKey) rightShift = false;
     lastTapUp = !shiftOther && performance.now() - shiftDownAt < 300 ? performance.now() : 0;
     if (!e.shiftKey) scrollBack();
   }, true);
-  addEventListener("blur", scrollBack);
+  addEventListener("blur", () => { rightShift = false; scrollBack(); });
 
   // ---------------------------------------------------------------- ghost: walk the code line by line
   // Ctrl + Shift (pressed and let go with no other key) turns the ghost on or off. It's a maroon line in the
@@ -4434,6 +4437,18 @@
     Object.assign(ask, { reqId: d.id, node: r.node, line, text, src, key: "code:" + r.node + ":" + line, fn: r.fn, file: r.file });
     if (!state.asks[d.id]) loadAsks(d.id);
     showAsk("line");
+    return true;
+  }
+
+  // Right Shift + ,: the "This line" tab for the line you're on (the current step's, or the ghost's in ghost
+  // mode), when the code viewer shows it for this request; otherwise (or if that line never ran) the whole
+  // request tab, as the bottom Claude tab does.
+  async function askAboutCurrentLine() {
+    const d = state.detail, t = blameTarget();
+    const row = t && side.reqId === d.id && document.getElementById("src-" + t.line);
+    const src = row?.querySelector(".code")?.textContent.trim();
+    if (src && await askAboutCodeLine(d.id, t.file, t.line, side.seq ?? null, src)) return;
+    if (state.detail === d && $("#ask").classList.contains("hidden")) openChat(d);
   }
 
   // The bottom Claude tab: chat about the whole request.
@@ -4644,7 +4659,7 @@
     $("#ask-where").title = `${ask.fn} · ${ask.file}:${ask.line}`;
     const qHTML = (q) => q ? `<div class="ask-q">${esc(q)}</div>` : '<div class="ask-q empty">Explain this line in more detail.</div>';
     $("#ask-body").innerHTML = `<div class="ask-ctx"><span class="walk-line">L${ask.line}</span>${ask.text ? md(ask.text) : `<code>${esc(ask.src || "")}</code>`}
-        <div class="ask-ctx-note">Claude also gets this function's source, the real values its variables had, its SQL and the request/response. One answer per question; it counts toward your plan's usage.</div></div>` +
+        <div class="ask-ctx-note">Claude also gets this function's source, the real values its variables had, its SQL, the class it's in, the calls that led here (the lines around each call) and the request/response. One answer per question; it counts toward your plan's usage.</div></div>` +
       mine.map((a) => `${qHTML(a.question)}<div class="ask-a">${mdBlock(a.answer)}<div class="ask-meta">Claude Code (${esc(modelName(a.model))}) · ${new Date(a.created * 1000).toLocaleString()}</div></div>`).join("") +
       (pending ? `${qHTML(pending.question)}<div class="spinner" style="padding:2px 0">Claude is reading the code and values…</div>` : "") +
       (st.error && st.errorKey === ask.node + ":" + ask.line ? `<div class="error-box">${esc(st.error)}</div>` : "");
