@@ -249,7 +249,36 @@ definition with `openSide(..., { nav: true, seq: null })`; `ghostOut` pops, or w
 `base`'s parent at `base.call_line` (`sideIdx().parents`). Colour: `--ghost` (#a33b2f).
 While it's on, `side.ghostChain` (the `callChain()` at the start) is what `callChain()` returns, so `paintStack`
 keeps the stacked callers and ghost moves only change the live (top) viewer; `ghostOff` clears it before going
-back to the current line. Double tap Shift is ignored while `ghost` is set. `#side-ghost` (a `span` next to
+back to the current line. Double tap Shift runs `ghostBack` instead of `backToOrigin` while `ghost` is set: reopens `ghost.file` if
+another file is showing, pops `ghost.jumps` (see below) and puts the ghost back on that entry's line with that entry's
+name highlight (`usesOf` again if it was another name), looks up that line's calls again, then centres the ghost's
+row and scrolls fully left; with `ghost.jumps` empty it only centres the ghost's row. Names: a Ctrl tap (`ctrlTap`, set on a Control keydown with no Shift / Alt / Meta, cleared by
+any other keydown, `mousedown` or `wheel`; acted on at the Control keyup unless the Ctrl + Shift combo is in
+progress) calls `ghostNextWord`: `namesIn` lists the ghost row's identifiers (not `PY_KEYWORDS`, not inside
+`.py-s` / `.py-c`), the one after the use the ghost is on (`occ[cur]`; the first if none, wrapping) becomes
+`ghost.word = { i, text, occ, cur }`, where `occ` (`usesOf`) is every whole-word use in `#side-body`'s rows (same
+filters) and `cur` the one on the ghost's line. `paintGhostWord` (also called from `paintGhost`, so redraws keep
+it) sets two CSS highlights at priority 2 (over the call highlights): `ghost-word-sel` (`occ[cur]`, solid yellow)
+and `ghost-word` (the rest, paler). Ctrl + ↑ / ↓ (`ghostWordStep`) move `cur` round `occ`, or, when plain moves
+took the ghost off `occ[cur]`, to the first use below / above the ghost's line; `showWordUse` moves the ghost there
+(`ghost.line`, `paintGhost`, `findGhostCalls`), centres the row and scrolls sideways to keep the name clear of the
+sticky gutter. Before the first jump of a Ctrl press (`ctrlJumped` false; reset on every Control keydown and
+keyup) it pushes `{ line, word: { text, i, cur } }`, where the ghost jumped from, on `ghost.jumps`, so the jumps
+of one press are one entry. `ghostShow(clear)` runs after every ghost move: plain ↑ / ↓ (`ghostMove`) pass `false`
+and keep `word` and `jumps`; `ghostOn` / `ghostInto` / `ghostOut` pass `true` and clear both. Esc clears `word` (`clearGhostWord`), only while there is one.
+
+The ghost is kept per request in localStorage `tracer.ghosts` (reqId -> `{ file, line, base, stack, chain, word:
+{ text, i, cur }, jumps }`, node ids for `base`, the stack's bases and the frozen `side.ghostChain`; the 50 most
+recently saved requests are kept). `saveGhost` runs from `paintGhostWord` (so on every paint), not while restoring or when `ghost.reqId` isn't the request in the viewer; `ghostOff` deletes the entry.
+`markSide` calls `ghostSync` before `paintGhost`: a ghost for another request is put away (`ghost = null`, still
+saved), and with no ghost a saved one for `side.reqId` is restored (`restoreGhost`): nodes are found by id in
+`side.trace.calls` (`findNode`), the chain falls back to `callChain()`, the ghost's file is opened if another is showing,
+the name's uses are found again (`usesOf`), then `ghostShow(false)` and the row is centred. While the ghost is away in
+its own file the code panel has no step (`side.seq` is null), so `saveSession` then saves the real step
+(`side.lastSeq`) with its own file and line; `restoreSession` reopens that step, `markSide` sets `side.lastSeq`,
+and the restored ghost reopens its file on top, so ghost off still goes back to the real step. (`restoreSession`
+looks the step up with `traceIndex(d)`, not `sideIdx()`, because `side.reqId` isn't the request yet at that point;
+before, the saved step never came back on a reload.) `#side-ghost` (a `span` next to
 `#side-tree-toggle`, `ICONS.ghost`, `pointer-events: none`) shows only under `body.ghost-on`, 16px so the bar keeps its height; so does the card's `.keys-pop-ghost`
 section (the ghost's keys). The icon is still (no animation). The values panel gets a big
 ghost instead: `body.ghost-on .side-main .side-vals::after`, a filled ghost (a data-URL SVG used as a `mask`,

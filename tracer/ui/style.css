@@ -1131,6 +1131,9 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .side .src-line.ghost-line { --row-bg: color-mix(in srgb, var(--ghost) 40%, transparent); background: var(--row-bg); border-left-color: var(--ghost); }
 .side .src-line.ghost-line > .ln { color: var(--text); font-weight: 600; }
 ::highlight(ghost-call) { background-color: color-mix(in srgb, var(--ghost) 35%, transparent); text-decoration: underline; text-decoration-color: #ff8a73; }
+/* the ghost's name highlight (Ctrl taps): solid on the use the ghost is on, paler on the other uses */
+::highlight(ghost-word) { background-color: rgba(250, 204, 21, .22); }
+::highlight(ghost-word-sel) { background-color: #facc15; color: #1a1400; }
 ::highlight(ghost-sel) { background-color: var(--ghost); color: #fff; text-decoration: underline; text-decoration-color: #ffd0c4; }
 /* the code viewer picked for Shift + arrows: the outline goes round the whole viewer (every stacked layer),
    drawn on top so no layer covers it */

@@ -639,6 +639,7 @@
     markJump(body, idx, cur, curLine);
     const target = document.getElementById("src-" + (curLine || side.line));
     if (target) target.classList.add(curLine ? "step" : "target");
+    ghostSync();
     paintGhost();
     $("#side-out").disabled = !canStepOut();
     $("#side-prev").disabled = $("#side-next").disabled = !(idx && idx.total);
@@ -1937,6 +1938,10 @@
         [`<kbd>Ctrl</kbd> + <kbd>.</kbd>`, "Go into the highlighted call"],
         [`<kbd>Ctrl</kbd> + <kbd>,</kbd>`, "Come back out of the call"],
         [`<kbd>Ctrl</kbd> + <kbd>←</kbd> / <kbd>→</kbd>`, "Choose between calls on the line"],
+        [`<kbd>Ctrl</kbd> (tap)`, "Highlight the next name on the line, and its uses in the file"],
+        [`<kbd>Ctrl</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd>`, "Take the ghost to the previous / next use of that name"],
+        [`<kbd>Shift</kbd> <kbd>Shift</kbd> (double tap)`, "Back to where you jumped from (again for earlier jumps)"],
+        [`<kbd>Esc</kbd>`, "Clear the name highlight"],
         [`<kbd>Shift</kbd> + <kbd>C</kbd>`, "Claude comments on the ghost's line"],
         [`<kbd>Ctrl</kbd> + <kbd>Shift</kbd>`, "Ghost off (back to the current line)"],
       ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("") + `</div>`;
@@ -2061,7 +2066,7 @@
     // back). Only for what was scrolled so far; scroll again and it goes back unless Ctrl is pressed again.
     if (e.key === "Shift") {
       if (e.repeat) return;
-      if (performance.now() - lastTapUp < 350) { lastTapUp = 0; if (!ghost) backToOrigin(); }  // not while the ghost is on
+      if (performance.now() - lastTapUp < 350) { lastTapUp = 0; ghost ? ghostBack() : backToOrigin(); }  // the ghost: back to its line
       shiftDownAt = performance.now(); shiftOther = e.ctrlKey || e.metaKey;  // Ctrl + Shift isn't a tap of Shift
       return;
     }
@@ -2140,6 +2145,7 @@
     const row = ghostRow();
     if (row) row.classList.add("ghost-line");
     paintGhostCalls();
+    paintGhostWord();  // (also saves the ghost)
   }
   // the calls on the ghost line: names followed by "(", outside strings and comments, that go to a project
   // function or class (looked up like go to definition)
@@ -2191,7 +2197,177 @@
     CSS.highlights.set("ghost-call", new Highlight(...all));
     CSS.highlights.set("ghost-sel", new Highlight(...sel));
   }
-  function ghostShow() {
+  // ---- names: each tap of Ctrl (pressed and let go alone) highlights the next name on the ghost's line in yellow
+  // (wrapping round), and every use of the same name in the file in a paler yellow. Ctrl + ↑ / ↓ then take the
+  // ghost to the previous / next use (its line goes there too). The first jump of each Ctrl press saves where the
+  // ghost jumped from (its line and the name highlighted then) on ghost.jumps; double tap Shift takes the ghost
+  // back one press at a time, to the starting point. Plain ↑ / ↓ moves and Ctrl taps (other names) save nothing.
+  // Names: identifiers that aren't Python keywords, outside strings and comments. The highlight stays while the
+  // ghost moves line by line; going into or out of a call, ghost off or Esc clear it.
+  const PY_KEYWORDS = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" "));
+  function inStrOrCmt(code, i) { const n = textAt(code, i)?.node.parentElement; return !!n?.closest(".py-s, .py-c"); }
+  function namesIn(code, only) {
+    const text = code.textContent, out = [];
+    const re = only ? new RegExp(`(?<![\\w])${only}(?![\\w])`, "g") : /(?<![\w])[A-Za-z_]\w*/g;
+    for (const m of text.matchAll(re)) {
+      if (!only && PY_KEYWORDS.has(m[0])) continue;
+      if (inStrOrCmt(code, m.index)) continue;
+      out.push({ text: m[0], at: m.index, end: m.index + m[0].length });
+    }
+    return out;
+  }
+  function ghostNextWord() {
+    const row = ghostRow();
+    if (!row) return;
+    const names = namesIn(row.querySelector(".code"));
+    if (!names.length) { toast("No names on this line."); return; }
+    // the name after the one the ghost is on (after Ctrl + ↑ / ↓ that's the use it was taken to), else the first
+    const on = ghost.word && ghost.word.occ[ghost.word.cur], j = on ? names.findIndex((n) => n.at === on.at && n.text === ghost.word.text) : -1;
+    const i = (j + 1) % names.length, w = names[i], occ = usesOf(w.text);
+    ghost.word = { i, text: w.text, occ, cur: Math.max(0, occ.findIndex((o) => o.line === ghost.line && o.at === w.at)) };
+    paintGhostWord();
+  }
+  // every use of a name in the file in the code viewer, as { line, at, end }
+  function usesOf(text) {
+    const occ = [];
+    for (const r of document.querySelectorAll("#side-body .src-line")) {
+      const code = r.querySelector(".code");
+      if (code && code.textContent.includes(text)) for (const o of namesIn(code, text)) occ.push({ line: +r.dataset.line, at: o.at, end: o.end });
+    }
+    return occ;
+  }
+  function wordRange(o) {
+    const code = document.getElementById("src-" + o.line)?.querySelector(".code");
+    const a = code && textAt(code, o.at), b = code && textAt(code, o.end);
+    if (!a || !b) return null;
+    const r = document.createRange();
+    r.setStart(a.node, a.off); r.setEnd(b.node, b.off);
+    return r;
+  }
+  function paintGhostWord() {
+    if (!window.CSS?.highlights) return;
+    for (const n of ["ghost-word", "ghost-word-sel"]) CSS.highlights.delete(n);
+    saveGhost();
+    const w = ghost?.word;
+    if (!w || ghost.file !== side.file || side.part) return;
+    const all = [], sel = [];  // solid: the use the ghost is on; paler: the others
+    w.occ.forEach((o, k) => { const r = wordRange(o); if (r) (k === w.cur ? sel : all).push(r); });
+    for (const [n, rs] of [["ghost-word", all], ["ghost-word-sel", sel]]) {
+      const h = new Highlight(...rs);
+      h.priority = 2;  // over the call highlights
+      CSS.highlights.set(n, h);
+    }
+  }
+  // the ghost on use k of the name: its line becomes the ghost's line (with its calls), in the middle of the code
+  // viewer, and the name itself scrolled into view. The name highlight stays (unlike other ghost moves).
+  function showWordUse(k) {
+    const w = ghost.word, o = w.occ[k], body = $("#side-body");
+    w.cur = k;
+    ghost.line = o.line;
+    ghost.calls = [];
+    paintGhost();  // the ghost line, its (cleared) calls and the name highlight
+    findGhostCalls();
+    document.getElementById("src-" + o.line)?.scrollIntoView({ block: "center", behavior: "auto" });
+    const rr = wordRange(o)?.getBoundingClientRect(), br = body.getBoundingClientRect();
+    if (rr) {
+      const gutter = body.querySelector(".src-line .ln")?.offsetWidth || 0;
+      if (rr.left < br.left + gutter) body.scrollLeft -= br.left + gutter - rr.left + 24;
+      else if (rr.right > br.right) body.scrollLeft += rr.right - br.right + 24;
+    }
+  }
+  function ghostWordStep(d) {
+    const w = ghost.word;
+    if (!w) { toast("Tap Ctrl to pick a name on the ghost's line first."); return; }
+    if (w.occ.length < 2) { toast(`"${w.text}" is used only here in this file.`); return; }
+    let k;
+    if (w.occ[w.cur]?.line === ghost.line) k = (w.cur + d + w.occ.length) % w.occ.length;
+    else {  // the ghost moved off the use (plain ↑ / ↓): the next use below / above where it is now
+      k = d > 0 ? w.occ.findIndex((o) => o.line > ghost.line) : w.occ.findLastIndex((o) => o.line < ghost.line);
+      if (k < 0) k = d > 0 ? 0 : w.occ.length - 1;
+    }
+    if (!ctrlJumped) {  // the first jump of this Ctrl press: remember where it jumped from
+      ghost.jumps.push({ line: ghost.line, word: { text: w.text, i: w.i, cur: w.cur } });
+      ctrlJumped = true;
+    }
+    showWordUse(k);
+    toast(`${w.text}: ${k + 1} of ${w.occ.length} (line ${w.occ[k].line})`);
+  }
+  function clearGhostWord() { ghost.word = null; paintGhostWord(); }
+  // double tap Shift while the ghost is on: the ghost back to where its last Ctrl press of jumps started (the line,
+  // with the name that was highlighted then), one press per double tap; with none left, the code viewer back on
+  // the ghost's line
+  async function ghostBack() {
+    if (ghost.file !== side.file) { await openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }); paintGhost(); }
+    const e = ghost.jumps.pop();
+    if (e) {
+      ghost.line = e.line;
+      if (e.word) {
+        const occ = ghost.word?.text === e.word.text ? ghost.word.occ : usesOf(e.word.text);
+        ghost.word = occ.length ? { text: e.word.text, i: e.word.i || 0, occ, cur: Math.min(e.word.cur || 0, occ.length - 1) } : null;
+      }
+      ghost.calls = []; paintGhost(); findGhostCalls();
+    }
+    ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" });
+    $("#side-body").scrollLeft = 0;
+    const left = ghost.jumps.length;
+    toast(!e ? "Back to the ghost's line." : left ? `Back to line ${ghost.line} (${left} more jump${left === 1 ? "" : "s"} back).` : `Back to line ${ghost.line}, where the jumps started.`);
+  }
+  // ---- the ghost is kept per request across reloads (localStorage "tracer.ghosts": reqId -> state): on or off,
+  // file and line, the into / out history, the frozen stack, the name highlight and the jumps to go back to. Saved
+  // whenever it's painted; brought back (ghostSync, from markSide) when that request is in the code viewer.
+  // Opening another request puts the ghost away (still saved) and brings that one's back, if it has one.
+  const GHOSTS_MAX = 50;
+  let ghostRestoring = false;
+  function savedGhosts() { try { return JSON.parse(localStorage.getItem("tracer.ghosts") || "{}") || {}; } catch { return {}; } }
+  function saveGhost() {
+    if (!ghost || ghostRestoring || ghost.reqId !== side.reqId) return;
+    const all = savedGhosts();
+    delete all[ghost.reqId];  // re-added last: the most recent ones are kept
+    all[ghost.reqId] = {
+      file: ghost.file, line: ghost.line, base: ghost.base?.id ?? null,
+      stack: ghost.stack.map((e) => ({ file: e.file, line: e.line, base: e.base?.id ?? null })),
+      chain: (side.ghostChain || []).map((n) => n.id),
+      word: ghost.word ? { text: ghost.word.text, i: ghost.word.i, cur: ghost.word.cur } : null,
+      jumps: ghost.jumps,
+    };
+    const ids = Object.keys(all);
+    for (const id of ids.slice(0, Math.max(0, ids.length - GHOSTS_MAX))) delete all[id];
+    localStorage.setItem("tracer.ghosts", JSON.stringify(all));
+  }
+  function findNode(id) {
+    if (id == null || !side.trace || side.trace.id !== side.reqId) return null;
+    const todo = [...(side.trace.calls?.children || [])];
+    while (todo.length) { const n = todo.pop(); if (n.id === id) return n; todo.push(...(n.children || [])); }
+    return null;
+  }
+  function ghostSync() {
+    if (ghost && ghost.reqId !== side.reqId) { ghost = null; side.ghostChain = null; }  // another request: this one stays saved
+    if (ghost || ghostRestoring || !side.reqId || side.part) return;
+    const s = savedGhosts()[side.reqId];
+    if (s) restoreGhost(side.reqId, s);
+  }
+  async function restoreGhost(reqId, s) {
+    ghostRestoring = true;
+    try {
+      const chain = (s.chain || []).map(findNode).filter(Boolean);
+      side.ghostChain = chain.length ? chain : callChain();
+      ghost = { reqId, file: s.file, line: s.line, base: findNode(s.base), calls: [], sel: 0, word: null, jumps: Array.isArray(s.jumps) ? s.jumps : [],
+        stack: (s.stack || []).map((e) => ({ file: e.file, line: e.line, base: findNode(e.base) })) };
+      if (side.file !== s.file) await openSide(reqId, s.file, s.line, { nav: true, seq: null, node: null });
+      if (ghost?.reqId !== reqId || side.reqId !== reqId) return;
+      if (s.word) {
+        const occ = usesOf(s.word.text);
+        if (occ.length) ghost.word = { text: s.word.text, i: s.word.i || 0, occ, cur: Math.min(s.word.cur || 0, occ.length - 1) };
+      }
+    } finally { ghostRestoring = false; }
+    if (!ghost || ghost.reqId !== reqId) return;
+    ghostShow(false);
+    requestAnimationFrame(() => ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" }));
+  }
+  // after the ghost moved; clear: it went into or out of a call (or just came on), so the name highlight and the
+  // jumps to go back through go (plain ↑ / ↓ moves keep them)
+  function ghostShow(clear) {
+    if (ghost && clear) { ghost.word = null; ghost.jumps = []; }
     paintGhost();
     ghostRow()?.scrollIntoView({ block: "nearest", behavior: "auto" });
     if (ghost) { ghost.calls = []; findGhostCalls(); }
@@ -2206,11 +2382,14 @@
       line = +([...document.querySelectorAll("#side-body .src-line")].find((r) => r.getBoundingClientRect().bottom > top + 4)?.dataset.line || side.line || 1);
     }
     side.ghostChain = callChain();  // the stacked callers stay put; the ghost moves in the viewer on top
-    ghost = { file: side.file, line, stack: [], base: cur && cur[1].node.file === side.file ? cur[1].node : null, calls: [], sel: 0 };
-    ghostShow();
+    ghost = { reqId: side.reqId, file: side.file, line, stack: [], base: cur && cur[1].node.file === side.file ? cur[1].node : null, calls: [], sel: 0, word: null, jumps: [] };
+    ghostShow(true);
     toast("Ghost on");
   }
   async function ghostOff() {
+    const saved = savedGhosts();
+    delete saved[ghost.reqId];
+    localStorage.setItem("tracer.ghosts", JSON.stringify(saved));
     ghost = null;
     side.ghostChain = null;
     paintGhost();
@@ -2218,12 +2397,12 @@
     await toCurrentLine();
   }
   function ghostMove(d) {
-    if (ghost.file !== side.file) { openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }).then(ghostShow); return; }
+    if (ghost.file !== side.file) { openSide(side.reqId, ghost.file, ghost.line, { nav: true, seq: null, node: null }).then(() => ghostShow(false)); return; }
     const last = document.querySelectorAll("#side-body .src-line").length;
     const line = Math.min(last, Math.max(1, ghost.line + d));
     if (line === ghost.line) return;
     ghost.line = line;
-    ghostShow();
+    ghostShow(false);
   }
   async function ghostInto() {
     const c = ghost.calls?.[ghost.sel];
@@ -2231,7 +2410,7 @@
     ghost.stack.push({ file: ghost.file, line: ghost.line, base: ghost.base });
     Object.assign(ghost, { file: c.def.file, line: c.def.line, base: null });
     await openSide(side.reqId, c.def.file, c.def.line, { nav: true, seq: null, node: null });
-    ghostShow();
+    ghostShow(true);
     toast(`Into ${c.name} → ${c.def.file}:${c.def.line}`);
   }
   async function ghostOut() {
@@ -2243,12 +2422,17 @@
     }
     Object.assign(ghost, { file: to.file, line: to.line, base: to.base });
     await openSide(side.reqId, to.file, to.line, { nav: true, seq: null, node: null });
-    ghostShow();
+    ghostShow(true);
     ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" });
   }
   // Ctrl + Shift on its own: on / off (when let go, so it doesn't fire while another key is part of the press)
   let ghostCombo = false, ghostComboOther = false;
+  let ctrlTap = false;  // Ctrl pressed alone (nothing else before it's let go): next name, while the ghost is on
+  let ctrlJumped = false;  // this Ctrl press has jumped already (its starting place is saved on ghost.jumps)
   addEventListener("keydown", (e) => {
+    if (e.key === "Control" && !e.repeat) ctrlJumped = false;
+    if (e.key === "Control") ctrlTap = !e.repeat ? !e.shiftKey && !e.altKey && !e.metaKey : ctrlTap;
+    else ctrlTap = false;
     if (e.key === "Control" || e.key === "Shift") {
       if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && !e.repeat && !ghostCombo) { ghostCombo = true; ghostComboOther = false; }
       return;
@@ -2258,7 +2442,8 @@
     const k = e.code;
     let act = null;
     if (!e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => ghostMove(e.key === "ArrowDown" ? 1 : -1);
-    else if (e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => {};  // the walkthrough's step over: the real step stays put while the ghost is on
+    else if (e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => ghostWordStep(e.key === "ArrowDown" ? 1 : -1);  // not the walkthrough's step over: the real step stays put
+    else if (!e.ctrlKey && !e.shiftKey && e.key === "Escape" && ghost.word) act = clearGhostWord;
     else if (e.ctrlKey && !e.shiftKey && k === "Period") act = ghostInto;
     else if (e.ctrlKey && !e.shiftKey && k === "Comma") act = ghostOut;
     else if (e.ctrlKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) act = () => {
@@ -2271,14 +2456,19 @@
     e.preventDefault(); e.stopImmediatePropagation();  // not the walkthrough's ↑ / ↓, not the browser's own Ctrl keys
     act();
   }, true);
+  addEventListener("mousedown", () => { ctrlTap = false; }, true);
+  addEventListener("wheel", () => { ctrlTap = false; }, { capture: true, passive: true });
   addEventListener("keyup", (e) => {
+    if (e.key === "Control") ctrlJumped = false;  // the next press's first jump saves a new place to go back to
+    if (e.key === "Control" && ctrlTap && !ghostCombo) { ctrlTap = false; if (ghost && !typingNow()) ghostNextWord(); return; }
+    if (e.key === "Control") ctrlTap = false;
     if (!ghostCombo || (e.key !== "Control" && e.key !== "Shift")) return;
     ghostCombo = false;
     const used = ghostComboOther || ghostComboUsed;
     ghostComboUsed = false;
     if (!used && !typingNow()) ghost ? ghostOff() : ghostOn();
   }, true);
-  addEventListener("blur", () => { ghostCombo = false; ghostComboUsed = false; });
+  addEventListener("blur", () => { ghostCombo = false; ghostComboUsed = false; ctrlTap = false; ctrlJumped = false; });
   // Shift + C (either Shift, not while typing): Claude comments on a line, like the comment icon at the end of
   // a line: the ghost's line while the ghost is on, otherwise the current step's line
   addEventListener("keydown", (e) => {
@@ -4710,8 +4900,11 @@
     if (!d || state.view === "endpoints") return;
     const snap = { reqId: d.id, scroll: $("#detail").scrollTop };
     if (side.reqId === d.id && side.file && !side.part) {
-      snap.side = { open: codeOpen(), full: document.body.classList.contains("side-full"), file: side.file, line: side.line,
-        seq: side.seq || null, ret: side.ret ? { after: side.ret.after, k: side.ret.k } : null, top: $("#side-body").scrollTop };
+      // the ghost away on its own file leaves no step in the code panel (side.seq): keep the real one (side.lastSeq),
+      // at its own file and line, so it comes back too (the ghost then reopens its file, see restoreGhost)
+      const gs = !side.seq && ghost && side.lastSeq?.reqId === d.id ? sideIdx()?.steps[side.lastSeq.seq] : null;
+      snap.side = { open: codeOpen(), full: document.body.classList.contains("side-full"), file: gs ? gs.node.file : side.file, line: gs ? gs.line : side.line,
+        seq: side.seq || (gs ? side.lastSeq.seq : null), ret: side.ret ? { after: side.ret.after, k: side.ret.k } : null, top: $("#side-body").scrollTop };
     }
     if (sqlp.open) snap.sql = { auto: sqlp.auto };
     if (ask.reqId === d.id && !$("#ask").classList.contains("hidden")) snap.ask = { mode: ask.mode, key: ask.key, draft: $("#ask-input").value };
@@ -4734,7 +4927,7 @@
     const sv = snap.side;
     if (sv?.file) {
       side.trace = d;
-      const st = sv.seq && sideIdx()?.steps[sv.seq];
+      const st = sv.seq && traceIndex(d)?.steps[sv.seq];  // (not sideIdx(): side.reqId isn't this request yet)
       await openSide(id, sv.file, sv.line || 1, st ? { seq: sv.seq, node: st.node } : {});
       if (sv.ret && st) goStop(sv.ret.after, sv.ret.k);
       if (!sv.open) closeSide();
