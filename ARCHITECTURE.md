@@ -238,9 +238,8 @@ toggles it on keyup when no other key was pressed while both were held (`ghostCo
 press didn't keep a scroll (`ghostComboUsed`, set by the Ctrl-keeps-scroll branch); a Shift press with Ctrl held
 isn't a Shift tap. `ghostOn` starts on the current step's line (`currentStep()`) or the first line in view;
 `ghostOff` clears it and runs `toCurrentLine()` (shared with double tap Shift). A capturing window `keydown`
-(before the walkthrough's document listener, which it stops) handles ↑ / ↓ (`ghostMove`), swallows Ctrl + ↑ / ↓ (so the walkthrough's step over doesn't move the real step), Ctrl + `Equal` /
-`NumpadAdd` (`ghostInto`), Ctrl + `Minus` (`ghostOut`) and Ctrl + Shift + `Comma` / `Period` (choose a call),
-with `preventDefault` so the browser doesn't zoom. `paintGhost` (also called from `markSide`, so it survives
+(before the walkthrough's document listener, which it stops) handles ↑ / ↓ (`ghostMove`), swallows Ctrl + ↑ / ↓ (so the walkthrough's step over doesn't move the real step), Ctrl + `Period`
+(`ghostInto`), Ctrl + `Comma` (`ghostOut`) and Ctrl + ← / → (choose a call), with `preventDefault`. `paintGhost` (also called from `markSide`, so it survives
 re-renders) puts `.ghost-line` on `#src-<line>` when `ghost.file` is open and `body.ghost-on` on the page.
 `findGhostCalls` finds `name(` / `a.b(` in the line's text outside `.py-s` / `.py-c` (skipping keywords and
 `def` / `class` names), looks each up with `/definition` (cached in `ghostDefs`) and keeps `def` / `class`
@@ -252,13 +251,28 @@ While it's on, `side.ghostChain` (the `callChain()` at the start) is what `callC
 keeps the stacked callers and ghost moves only change the live (top) viewer; `ghostOff` clears it before going
 back to the current line. Double tap Shift is ignored while `ghost` is set. `#side-ghost` (a `span` next to
 `#side-tree-toggle`, `ICONS.ghost`, `pointer-events: none`) shows only under `body.ghost-on`, 16px so the bar keeps its height; so does the card's `.keys-pop-ghost`
-section (the ghost's keys). Its SVG wiggles
-(`ghost-wiggle`, still under `prefers-reduced-motion`). A scroll also hides `#keys-pop`.
+section (the ghost's keys). The icon is still (no animation). The values panel gets a big
+ghost instead: `body.ghost-on .side-main .side-vals::after`, a filled ghost (a data-URL SVG used as a `mask`,
+`contain`ed in the content box, 12px / 8% padding) painted in `--ghost` at 30%. It is as tall as the glass
+(`--glass-h`), so it fills the written part of the panel, scrolls with it and grows as sections open; `z-index: 0`
+puts it over the glass (`::before`) and under the content (`z-index: 1`) and the header (`2`). The right-hand backdrop glow has two copies:
+`body::before` (still) and `#bg-flow` (a fixed `div`, first in `<body>`, 200vh tall, made of 100vh tiles with
+`repeat-y`; the Ember and Sunset glows are drawn again one tile up / down so the tiles join without a seam).
+`#bg-flow`'s colours are about twice as strong as the still copy's. `body.ghost-on` cross-fades them (opacity, 1.2s). `paintGhost` calls `bgFlow(on)`, which runs a rAF loop
+(`bgFlowStep`, state in `bgFlowState`): the speed eases toward `BG_FLOW_SPEED` (0.125 screens/s, 8 s a screen) while on and toward
+0 when off, the offset wraps every screen and is applied as `translate3d` (compositor only); the loop stops once
+the speed is near zero. The emerald glow stays on `body` with no solid colour (the black is on `html`), so both
+glow layers (`z-index: -1`) show between them. Under `prefers-reduced-motion`, `#bg-flow` is hidden and the still
+glow stays. A scroll also hides `#keys-pop`.
 
 Code viewer gutter: inside `.side`, each `.src-line` / `.src-cmt`'s `.ln` is `position: sticky; left: 0`
 (`.seq-cell` scrolls with the code, under it), painted with the row's tint (`--row-bg`, set by `.ran` / `.target` / `.step`)
 over `var(--panel)` so code slides under it. The row's coloured left bar moves from the row's border (width 0
-there) to `.ln`'s, whose colour is `inherit`ed from the row, so it stays in place too. `#keys-pop` is 55% panel
+there) to `.ln`'s, whose colour is `inherit`ed from the row, so it stays in place too. `#side-body`'s scrollbars are 3px
+lines (`::-webkit-scrollbar`, transparent track and corner, no arrow buttons; Chrome can't thin only one, so
+both are styled). The horizontal thumb is transparent except under `.hscroll`, which `sideHScrollbar` (a
+passive `scroll` listener next to the line-comment buttons) adds for 900 ms after `scrollLeft` changes, so
+vertical scrolling never shows it. `#keys-pop` is 55% panel
 with a backdrop blur. Right
 Shift + / (`Slash`, `nextScrollPane`) moves to the next open pane; Right Shift + 1–5 (`Digit1`…; these are
 `KEYS` rows without a label, listed under "Moving around") call `pickScrollPane`, which runs `show()` (walk: the Walkthrough tab; claude: also blurs
@@ -400,6 +414,12 @@ viewer:
   node, then `ask` is filled like `openAsk` (key `code:<node>:<line>`, the walkthrough's explanation of that
   node + line if there is one, else `src`, the code line, is shown in the header) and `showAsk("line")`.
   Answers are stored per (node, line), so a code line and the walkthrough line for it share them.
+  Neither button is put on an empty line (no text in its `.code`); hovering one takes them off the line before.
+  **Shift + C** (a capture `keydown` listener after the ghost section; either Shift, not while typing or
+  with Ctrl / Alt / Meta) calls `writeLineComment` for the ghost's line (`ghost.file` / `ghost.line`; refused
+  with a toast when that row is empty) while the ghost is on, otherwise the current step's line
+  (`currentStep()`, its node's file). `seq` is the current step when it's in the same file. A line that
+  already has a comment gets a toast instead. With no line to use, the key is left alone.
 * **Explorer** (`revealInTree`, `/tree`): read-only project tree following the viewer.
 
 ### Walkthrough and its player

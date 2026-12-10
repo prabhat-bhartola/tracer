@@ -451,6 +451,14 @@ body.side-resizing { cursor: col-resize; user-select: none; }
 .side-note:empty { display: none; }
 .ran-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--ok-soft); border-left: 3px solid var(--ok); vertical-align: -1px; }
 .side-body { flex: 1; overflow: auto; min-width: 0; }
+/* the code view's scrollbars: very thin lines, no arrow buttons. The bottom one shows only while you scroll
+   sideways (app.js adds .hscroll for a moment after scrollLeft changes), so moving down doesn't show it */
+.side-body::-webkit-scrollbar { width: 3px; height: 3px; }
+.side-body::-webkit-scrollbar-track, .side-body::-webkit-scrollbar-corner { background: transparent; }
+.side-body::-webkit-scrollbar-thumb { border-radius: 2px; background: color-mix(in srgb, var(--text) 35%, transparent); }
+.side-body::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--text) 55%, transparent); }
+.side-body::-webkit-scrollbar-thumb:horizontal { background: transparent; }
+.side-body.hscroll::-webkit-scrollbar-thumb:horizontal { background: color-mix(in srgb, var(--text) 35%, transparent); }
 .src { font: 12.5px/1.55 var(--mono); padding: 6px 0; min-width: max-content; }
 .src-line { display: grid; grid-template-columns: var(--ln-w, 44px) 6px auto; border-left: 3px solid transparent; }
 .src.has-seq .src-line { grid-template-columns: var(--ln-w, 44px) var(--seq-w, 10ch) auto; }
@@ -662,18 +670,40 @@ body.side-open .flow-overlay { right: calc(var(--side-w) + 2 * var(--g)); }
 /* ---------------------------------------------------------------- backdrop: black, with a pink-purple glow that shines through the gaps */
 html { background: #000; }
 body {
-  /* top-left: "Emerald", green into teal, fading out in sky blue; the three on the right are at 75% intensity */
+  /* top-left: "Emerald", green into teal, fading out in sky blue (no solid colour under it: the black is on html,
+     so the right-hand glow below can sit between the two) */
   background:
-    radial-gradient(50% 57% at 0% 0%, rgba(16, 185, 129, .72) 0%, rgba(20, 184, 166, .42) 45%, rgba(56, 189, 248, .16) 75%, transparent 100%),
+    radial-gradient(50% 57% at 0% 0%, rgba(16, 185, 129, .72) 0%, rgba(20, 184, 166, .42) 45%, rgba(56, 189, 248, .16) 75%, transparent 100%);
+  background-attachment: fixed;
+}
+/* the right-hand glow, at 75% intensity. Two copies: the still one (body::before) and a flowing one (#bg-flow)
+   that is shown while the ghost is on; they cross-fade when the ghost goes on or off */
+body::before, .bg-flow { content: ""; position: fixed; left: 0; right: 0; top: 0; z-index: -1; pointer-events: none; transition: opacity 1.2s ease; }
+body::before {
+  bottom: 0;
+  background:
     /* right, a little above the middle: "Ember", red into orange, fading out in gold */
     radial-gradient(50% 57% at 100% 35%, rgba(239, 68, 68, .36) 0%, rgba(249, 115, 22, .21) 40%, rgba(234, 179, 8, .075) 72%, transparent 100%),
     /* right middle: "Violet", violet into magenta, fading out in pink */
     radial-gradient(27% 31% at 100% 50%, rgba(168, 85, 247, .45) 0%, rgba(217, 70, 239, .255) 40%, rgba(236, 72, 153, .09) 70%, transparent 100%),
     /* right, near the bottom: "Sunset", orange into pink, fading out in purple */
-    radial-gradient(50% 57% at 100% 85%, rgba(251, 146, 60, .375) 0%, rgba(236, 72, 153, .255) 42%, rgba(147, 51, 234, .105) 72%, transparent 100%),
-    #000;
-  background-attachment: fixed;
+    radial-gradient(50% 57% at 100% 85%, rgba(251, 146, 60, .375) 0%, rgba(236, 72, 153, .255) 42%, rgba(147, 51, 234, .105) 72%, transparent 100%);
 }
+/* the flowing copy, about twice as strong as the still glow: two screens tall, made of screen-tall tiles that join without a seam (the glows that spill
+   over a tile's edge are drawn again on the other side), moved up by app.js (bgFlowStep) and wrapped every screen */
+.bg-flow {
+  height: 200vh; opacity: 0; will-change: transform;
+  background-size: 100% 100vh; background-repeat: repeat-y;
+  background-image:
+    radial-gradient(50% 57% at 100% 35%, rgba(239, 68, 68, .7) 0%, rgba(249, 115, 22, .42) 40%, rgba(234, 179, 8, .15) 72%, transparent 100%),
+    radial-gradient(50% 57% at 100% 135%, rgba(239, 68, 68, .7) 0%, rgba(249, 115, 22, .42) 40%, rgba(234, 179, 8, .15) 72%, transparent 100%),
+    radial-gradient(27% 31% at 100% 50%, rgba(168, 85, 247, .85) 0%, rgba(217, 70, 239, .5) 40%, rgba(236, 72, 153, .18) 70%, transparent 100%),
+    radial-gradient(50% 57% at 100% 85%, rgba(251, 146, 60, .72) 0%, rgba(236, 72, 153, .5) 42%, rgba(147, 51, 234, .2) 72%, transparent 100%),
+    radial-gradient(50% 57% at 100% -15%, rgba(251, 146, 60, .72) 0%, rgba(236, 72, 153, .5) 42%, rgba(147, 51, 234, .2) 72%, transparent 100%);
+}
+body.ghost-on::before { opacity: 0; }
+body.ghost-on .bg-flow { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .bg-flow { display: none; } body.ghost-on::before { opacity: 1; } }
 
 /* ---------------------------------------------------------------- show-list button: same look and place as the collapse button */
 .list-expand {
@@ -1107,12 +1137,14 @@ mark.jump { background: color-mix(in srgb, var(--accent) 30%, transparent); colo
 .side.scroll-pick { animation: none; }
 .side.scroll-pick::after { content: ""; position: absolute; inset: 0; z-index: 200; pointer-events: none; border: 2px solid var(--accent); animation: scroll-pick-frame 1s ease-out forwards; }
 @keyframes scroll-pick-frame { 0%, 55% { border-color: var(--accent); } 100% { border-color: transparent; } }
-/* the ghost icon next to the file explorer button while the ghost is on: just a sign (not a button), wiggling */
+/* the ghost icon next to the file explorer button while the ghost is on: just a sign (not a button), still */
 .side-ghost { display: none; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; color: #ff8a73; pointer-events: none; }  /* smaller than the buttons: the bar doesn't grow */
 body.ghost-on .side-ghost { display: inline-flex; }
-.side-ghost svg { animation: ghost-wiggle 1.6s ease-in-out infinite; transform-origin: 50% 80%; }
-@keyframes ghost-wiggle { 0%, 100% { transform: rotate(0) translateY(0); } 25% { transform: rotate(-9deg) translateY(-1px); } 50% { transform: rotate(0) translateY(0); } 75% { transform: rotate(9deg) translateY(-1px); } }
-@media (prefers-reduced-motion: reduce) { .side-ghost svg { animation: none; } }
 /* the shortcuts card's "Ghost mode" section: only while the ghost is on */
+/* while the ghost is on, a big ghost sits on the debugger (values) panel's content, behind the text: filled, faint,
+   centred in the glass (the part of the panel with something written in it, --glass-h) and scrolling with it */
+body.ghost-on .side-main .side-vals::after { content: ""; position: absolute; top: 0; left: 0; right: 0; height: var(--glass-h, 0px);
+  z-index: 0; pointer-events: none; box-sizing: border-box; padding: 12px 8%; background: color-mix(in srgb, var(--ghost) 30%, transparent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M3.8 13.8V7.2a4.2 4.2 0 0 1 8.4 0v6.6l-1.4-1.1-1.4 1.1L8 12.7l-1.4 1.1-1.4-1.1zM5.5 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0zM8.7 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0z'/%3E%3C/svg%3E") center / contain no-repeat content-box; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill-rule='evenodd' d='M3.8 13.8V7.2a4.2 4.2 0 0 1 8.4 0v6.6l-1.4-1.1-1.4 1.1L8 12.7l-1.4 1.1-1.4-1.1zM5.5 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0zM8.7 7.2a.9.9 0 1 0 1.8 0a.9.9 0 1 0-1.8 0z'/%3E%3C/svg%3E") center / contain no-repeat content-box; }
 .keys-pop-ghost { display: none; }
 body.ghost-on .keys-pop-ghost { display: block; }

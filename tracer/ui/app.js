@@ -506,6 +506,19 @@
     lineBusy.get(key).delete(line);
     if (side.reqId === reqId && side.file === file) paintComments();
   }
+  // the code view's bottom scrollbar (a thin line) shows only while it scrolls sideways: .hscroll for a moment
+  // after scrollLeft changes; scrolling down leaves it hidden
+  (function sideHScrollbar() {
+    const body = $("#side-body");
+    let left = body.scrollLeft, timer = 0;
+    body.addEventListener("scroll", () => {
+      if (body.scrollLeft === left) return;
+      left = body.scrollLeft;
+      body.classList.add("hscroll");
+      clearTimeout(timer);
+      timer = setTimeout(() => body.classList.remove("hscroll"), 900);
+    }, { passive: true });
+  })();
   const lcBtn = document.createElement("button");
   lcBtn.type = "button";
   lcBtn.className = "lc-btn";
@@ -521,6 +534,7 @@
   $("#side-body").addEventListener("mouseover", (e) => {
     const row = e.target.closest(".src-line");
     const code = row && !side.part && row.querySelector(".code");
+    if (code && !code.textContent.trim()) { lcBtn.remove(); askLineBtn.remove(); return; }  // empty line: nothing to ask about
     if (code && lcBtn.parentNode !== code) {
       if (!askLineBtn.innerHTML) askLineBtn.innerHTML = ICON_CLAUDE;
       code.append(lcBtn, askLineBtn);
@@ -1913,15 +1927,17 @@
         [`<kbd>Shift</kbd> + arrows, then <kbd>Ctrl</kbd>`, "Keep the new position (don't go back when Shift is let go)"],
         [`<kbd>Shift</kbd> <kbd>Shift</kbd> (double tap)`, "Back to the current line in the code viewer"],
         [`<kbd>Ctrl</kbd> + <kbd>Shift</kbd>`, "Ghost on / off: walk the code line by line"],
+        [`<kbd>Shift</kbd> + <kbd>C</kbd>`, "Claude comments on the current line"],
         [`<kbd>Right Shift</kbd> + <kbd>/</kbd>`, "Choose the next open panel for Shift + arrows"],
         [`<kbd>Right Shift</kbd> + <kbd>1</kbd>–<kbd>5</kbd>`, "Choose (and open): 1 walkthrough · 2 code · 3 debugger · 4 Claude · 5 SQL"],
       ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("") +
       // the ghost's own keys, shown only while it's on (body.ghost-on)
       `<div class="keys-pop-ghost"><div class="keys-pop-title keys-pop-sub">Ghost mode</div>` + [
         [`<kbd>↑</kbd> / <kbd>↓</kbd>`, "Move the ghost one line"],
-        [`<kbd>Ctrl</kbd> + <kbd>+</kbd>`, "Go into the highlighted call"],
-        [`<kbd>Ctrl</kbd> + <kbd>−</kbd>`, "Come back out of the call"],
-        [`<kbd>Ctrl</kbd> + <kbd>&lt;</kbd> / <kbd>&gt;</kbd>`, "Choose between calls on the line"],
+        [`<kbd>Ctrl</kbd> + <kbd>.</kbd>`, "Go into the highlighted call"],
+        [`<kbd>Ctrl</kbd> + <kbd>,</kbd>`, "Come back out of the call"],
+        [`<kbd>Ctrl</kbd> + <kbd>←</kbd> / <kbd>→</kbd>`, "Choose between calls on the line"],
+        [`<kbd>Shift</kbd> + <kbd>C</kbd>`, "Claude comments on the ghost's line"],
         [`<kbd>Ctrl</kbd> + <kbd>Shift</kbd>`, "Ghost off (back to the current line)"],
       ].map(([k, label]) => `<div class="keys-pop-row"><span class="keys-pop-keys">${k}</span><span>${esc(label)}</span></div>`).join("") + `</div>`;
     document.body.append(pop);
@@ -2086,17 +2102,41 @@
   // Ctrl + Shift (pressed and let go with no other key) turns the ghost on or off. It's a maroon line in the
   // code viewer that starts on the current line; ↑ / ↓ move it one line at a time through every line (not just
   // the ones that ran), and it never goes into a call by itself. The calls on its line that go to project
-  // functions or classes are highlighted, the selected one more strongly (the first at first); Ctrl + < / >
-  // choose another, Ctrl + plus goes into it (source only: no recorded values), Ctrl + minus comes back out
+  // functions or classes are highlighted, the selected one more strongly (the first at first); Ctrl + ← / →
+  // choose another, Ctrl + . goes into it (source only: no recorded values), Ctrl + , comes back out
   // (from the function the ghost started in: to its caller in this request). Turning it off brings the code
   // viewer back to the current line.
   let ghost = null;  // { file, line, stack: [{ file, line }], base: node, calls: [{ name, at, end, def }], sel }
   const ghostDefs = new Map();  // "reqId|file|line|dotted" -> definition (or null)
   const GHOST_SKIP = new Set("if elif while for in not and or return yield await assert del print with as lambda is except raise def class".split(" "));
   function ghostRow() { return ghost && ghost.file === side.file && !side.part ? document.getElementById("src-" + ghost.line) : null; }
+  // while the ghost is on, the right-hand glow behind the panels drifts upward without end (#bg-flow, made of
+  // screen-tall tiles that join without a seam). Its speed eases up from still when the ghost goes on and eases
+  // back down to still when it goes off, while the CSS cross-fades it with the still glow; then the loop stops.
+  const BG_FLOW_SPEED = 0.125;  // screens per second at full speed (8 s per screen, then round again)
+  const bgFlowState = { on: false, y: 0, v: 0, t: 0, raf: 0 };
+  function bgFlow(on) {
+    const f = bgFlowState;
+    if (f.on === on) return;
+    f.on = on;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches || f.raf) return;
+    f.t = performance.now();
+    f.raf = requestAnimationFrame(bgFlowStep);
+  }
+  function bgFlowStep(t) {
+    const f = bgFlowState, el = document.getElementById("bg-flow");
+    const dt = Math.min(0.1, Math.max(0, (t - f.t) / 1000));
+    f.t = t;
+    f.v += ((f.on ? BG_FLOW_SPEED : 0) - f.v) * Math.min(1, dt * 1.2);  // ease toward the target speed
+    f.y = (f.y + f.v * dt) % 1;
+    if (!f.on && f.v < BG_FLOW_SPEED / 400) { f.v = 0; f.raf = 0; return; }  // still (and faded out long ago)
+    if (el) el.style.transform = `translate3d(0, ${(-f.y * innerHeight).toFixed(2)}px, 0)`;
+    f.raf = requestAnimationFrame(bgFlowStep);
+  }
   function paintGhost() {
     document.querySelectorAll("#side-body .src-line.ghost-line").forEach((el) => el.classList.remove("ghost-line"));
     document.body.classList.toggle("ghost-on", !!ghost);
+    bgFlow(!!ghost);
     const row = ghostRow();
     if (row) row.classList.add("ghost-line");
     paintGhostCalls();
@@ -2206,7 +2246,7 @@
     ghostShow();
     ghostRow()?.scrollIntoView({ block: "center", behavior: "auto" });
   }
-  // Ctrl + Shift on its own: on / off (when let go, so Ctrl + Shift + < / > don't count)
+  // Ctrl + Shift on its own: on / off (when let go, so it doesn't fire while another key is part of the press)
   let ghostCombo = false, ghostComboOther = false;
   addEventListener("keydown", (e) => {
     if (e.key === "Control" || e.key === "Shift") {
@@ -2219,16 +2259,16 @@
     let act = null;
     if (!e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => ghostMove(e.key === "ArrowDown" ? 1 : -1);
     else if (e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) act = () => {};  // the walkthrough's step over: the real step stays put while the ghost is on
-    else if (e.ctrlKey && (k === "Equal" || k === "NumpadAdd")) act = ghostInto;
-    else if (e.ctrlKey && !e.shiftKey && (k === "Minus" || k === "NumpadSubtract")) act = ghostOut;
-    else if (e.ctrlKey && e.shiftKey && (k === "Comma" || k === "Period")) act = () => {
+    else if (e.ctrlKey && !e.shiftKey && k === "Period") act = ghostInto;
+    else if (e.ctrlKey && !e.shiftKey && k === "Comma") act = ghostOut;
+    else if (e.ctrlKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) act = () => {
       const n = ghost.calls?.length || 0;
       if (n < 2) { toast(n ? "Only one call on this line." : "No calls on this line."); return; }
-      ghost.sel = (ghost.sel + (k === "Period" ? 1 : -1) + n) % n;
+      ghost.sel = (ghost.sel + (e.key === "ArrowRight" ? 1 : -1) + n) % n;
       paintGhostCalls();
     };
     if (!act) return;
-    e.preventDefault(); e.stopImmediatePropagation();  // not the walkthrough's ↑ / ↓, not the browser's zoom
+    e.preventDefault(); e.stopImmediatePropagation();  // not the walkthrough's ↑ / ↓, not the browser's own Ctrl keys
     act();
   }, true);
   addEventListener("keyup", (e) => {
@@ -2239,6 +2279,24 @@
     if (!used && !typingNow()) ghost ? ghostOff() : ghostOn();
   }, true);
   addEventListener("blur", () => { ghostCombo = false; ghostComboUsed = false; });
+  // Shift + C (either Shift, not while typing): Claude comments on a line, like the comment icon at the end of
+  // a line: the ghost's line while the ghost is on, otherwise the current step's line
+  addEventListener("keydown", (e) => {
+    if (e.code !== "KeyC" || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.repeat || typingNow()) return;
+    const cur = currentStep();
+    let file, line, seq = null;
+    if (ghost) {
+      ({ file, line } = ghost);
+      if (cur && cur[1].node.file === file) seq = cur[0];
+      const code = ghost.file === side.file ? ghostRow()?.querySelector(".code") : null;
+      if (code && !code.textContent.trim()) { e.preventDefault(); toast("This line is empty: nothing to comment on."); return; }
+    } else if (cur) { [seq] = cur; file = cur[1].node.file; line = cur[1].line; }
+    if (!side.reqId || !file || !line) return;  // no line to comment on: Shift + C types / does what it did before
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (lineCmts[side.reqId + "|" + file]?.[line]) { toast("This line already has a comment, shown above it."); return; }
+    toast(`Claude is writing a comment for line ${line}…`);
+    writeLineComment(side.reqId, file, line, seq);
+  }, true);
 
   // Small Python highlighter for the side panel; returns one HTML string per line.
   const PY_KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self cls".split(" "));
