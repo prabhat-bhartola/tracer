@@ -438,10 +438,13 @@ viewer:
   and Right Shift + B in `KEYS`): `paintBlame` runs at the end of `paintGhost`, so on every step and every ghost
   move. `blameTarget()` is the ghost's line while the ghost is on (when its file is showing), else the current
   step's line (when its file is showing). One `.src-blame` row (`blameRow`, a grid like `.src-cmt`, sticky empty
-  `.ln`, indented to the line's own indentation) is put just before that `.src-line`; `scrollTop` is adjusted on
-  insert and on removal (`removeBlameRow`) so the code doesn't move on screen. Answers from `/blame` are cached per
-  `reqId|file|line` in `blameCache` for the page's life; `blameAt` drops an answer that comes back after you moved
-  on. Text: `author · <age> · summary` (`blameAge`: minutes, hours, days, months, years), "You · Not committed
+  `.ln`, indented to the line's own indentation) sits just before that `.src-line`. When the line changes, the old
+  row stays until the new line's answer is ready, then the same element is rewritten and moved in one go inside
+  `keepTop` (measures the first `.src-line` in view before and after and corrects `scrollTop`), so moving one line
+  only shifts the line between the two places and nothing above it; `removeBlameRow` uses `keepTop` too. If the
+  row lands above the top of the view it's scrolled into view. `fetchBlame` keeps one promise per
+  `reqId|file|line` in `blameCache` for the page's life, and after each paint the lines just above and below are
+  fetched ahead; `blameAt` drops an answer that comes back after you moved on. Text: `author · <age> · summary` (`blameAge`: minutes, hours, days, months, years), "You · Not committed
   yet", or the error (dimmer, `.err`); the row's `title` has the short hash, date and full message. Comment rows
   are still inserted right before the line, so they go between the blame row and the line.
 * **Line comments** (`lineCmts`, `lineBusy`, `/line-comments`): one shared `.lc-btn` is moved to the end of

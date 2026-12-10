@@ -680,7 +680,7 @@
   // (remembered, off at first). The collector runs git blame for that one line (/blame); answers are kept for
   // the page's life.
   let showBlame = localStorage.getItem("tracer.blame") === "1";
-  const blameCache = new Map();  // "reqId|file|line" -> { sha, author, time, summary, message, uncommitted } or { error }
+  const blameCache = new Map();  // "reqId|file|line" -> promise of { sha, author, time, summary, message, uncommitted } or { error }
   let blameRow = null, blameAt = "";
   function blameTarget() {
     if (side.part || !side.reqId || !side.file) return null;
@@ -697,38 +697,52 @@
     if (s < 86400 * 365) return n(Math.floor(s / (86400 * 30)), "month");
     return n(Math.floor(s / (86400 * 365)), "year");
   }
-  // take the row out, keeping the code below it where it is on screen
+  // Keep what's at the top of the code view still while the row is added, moved or taken out: the first row in
+  // view is measured before and after, and scrollTop makes up the difference. Moving the row one line (the
+  // usual case) then only shifts the line between its old and new place; nothing above it moves.
+  function keepTop(change) {
+    const body = $("#side-body"), top = body.getBoundingClientRect().top;
+    const anchor = [...body.querySelectorAll(".src > .src-line")].find((r) => r.getBoundingClientRect().bottom > top);
+    const y0 = anchor?.getBoundingClientRect().top;
+    change();
+    if (anchor?.isConnected && y0 != null) body.scrollTop += anchor.getBoundingClientRect().top - y0;
+  }
   function removeBlameRow() {
     if (!blameRow) return;
-    const body = $("#side-body"), next = blameRow.isConnected ? blameRow.nextElementSibling : null, y0 = next?.getBoundingClientRect().top;
-    blameRow.remove();
+    const el = blameRow;
     blameRow = null;
-    if (next && y0 != null) body.scrollTop += next.getBoundingClientRect().top - y0;
+    if (el.isConnected) keepTop(() => el.remove()); else el.remove();
   }
+  // one line's blame, asked once per page (the answer, or the request in flight, is kept in blameCache)
+  function fetchBlame(reqId, file, line) {
+    const key = `${reqId}|${file}|${line}`;
+    if (!blameCache.has(key)) blameCache.set(key, api(`/api/requests/${reqId}/blame?` + qs({ file, line })).catch((e) => ({ error: e.message })));
+    return blameCache.get(key);
+  }
+  // The old row stays where it is until the new line's blame is ready, then the same row is moved and
+  // rewritten in one go (no take-out-then-put-back jump). The lines just above and below are asked for ahead,
+  // so moving one line usually needs no wait.
   async function paintBlame() {
     const t = showBlame ? blameTarget() : null, key = t ? `${side.reqId}|${t.file}|${t.line}` : "";
-    if (key && key === blameAt && blameRow?.isConnected) return;
-    removeBlameRow();
+    if (!t) { blameAt = ""; removeBlameRow(); return; }
+    if (key === blameAt && blameRow?.isConnected) return;
     blameAt = key;
-    if (!t) return;
-    let b = blameCache.get(key);
-    if (!b) {
-      try { b = await api(`/api/requests/${side.reqId}/blame?` + qs({ file: t.file, line: t.line })); } catch (e) { b = { error: e.message }; }
-      blameCache.set(key, b);
-      if (blameAt !== key || blameRow) return;  // moved on (or drawn by a newer call) while git ran
-    }
+    const reqId = side.reqId, b = await fetchBlame(reqId, t.file, t.line);
+    if (blameAt !== key) return;  // moved on while git ran
     const row = document.getElementById("src-" + t.line);
-    if (!row || side.file !== t.file) return;
+    if (!row || side.file !== t.file) { removeBlameRow(); return; }
     const ind = (row.querySelector(".code")?.textContent.match(/^\s*/)?.[0].length) || 0;
     const text = b.error ? b.error : b.uncommitted ? "You · Not committed yet" : `${b.author} · ${blameAge(b.time)} · ${b.summary}`;
-    const el = document.createElement("div");
+    const el = blameRow || document.createElement("div");
     el.className = "src-blame" + (b.error ? " err" : "");
     el.title = b.error || b.uncommitted ? text : `${b.sha.slice(0, 8)} · ${b.author} · ${new Date(b.time * 1000).toLocaleString()}\n\n${b.message || b.summary}`;
-    el.innerHTML = `<span class="ln"></span><span class="seq-cell"></span><span class="code" style="--ind:${ind}ch"><span class="blame-ic">${ICONS.blame}</span>${esc(text)}</span>`;
-    const body = $("#side-body"), y0 = row.getBoundingClientRect().top;
-    row.before(el);
+    keepTop(() => {
+      el.innerHTML = `<span class="ln"></span><span class="seq-cell"></span><span class="code" style="--ind:${ind}ch"><span class="blame-ic">${ICONS.blame}</span>${esc(text)}</span>`;
+      if (el.nextElementSibling !== row) row.before(el);
+    });
     blameRow = el;
-    body.scrollTop += row.getBoundingClientRect().top - y0;  // the line stays where it was; the row takes the space above
+    if (el.getBoundingClientRect().top < $("#side-body").getBoundingClientRect().top) el.scrollIntoView({ block: "nearest", behavior: "auto" });  // line at the very top: show the row too
+    for (const n of [t.line + 1, t.line - 1]) if (n > 0 && document.getElementById("src-" + n)) fetchBlame(reqId, t.file, n);
   }
   function paintBlameBtn() {
     const b = $("#side-blame");
