@@ -4,6 +4,12 @@ This is the map of the code: what each part does, how data flows between them, a
 changing something. The [README](README.md) describes what you can do with the tool; this file describes how
 it does it. **Keep both up to date with every change** (a new feature, a changed behaviour, a new file,
 route, table or setting).
+[DECISIONS.md](DECISIONS.md) lists the behaviours that were asked for and must stay true. Read it before a
+change, don't undo an entry unless asked, and add each new request to it.
+[SETUP.md](SETUP.md) is the new-machine setup guide (written for Claude Code to follow); keep it right when
+setup changes (new dependency, port, env var, script). `scripts/start_tracer.sh` / `stop_tracer.sh` start and
+stop the collector (7070), bajrang through `tracer run` (8000) and the frontend (4200) in tmux sessions; they
+expect `bajrang` and `mobile_dairy_web` next to `endpoint-tracer` (or `BAJRANG_DIR` / `FRONTEND_DIR`).
 
 ## The big picture
 

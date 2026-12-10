@@ -4,6 +4,10 @@ See what happens inside your Django backend for every API call. No debugger, and
 
 How it works inside (the agent, the collector, the UI and how they fit together) is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+The behaviours you asked for, and what must not change, are listed in [DECISIONS.md](DECISIONS.md).
+
+Setting it up on another machine: [SETUP.md](SETUP.md) is a step-by-step guide for Claude Code to follow (system packages, the three repos, Claude Code, starting and checking everything).
+
 For each request it shows:
 
 - **Every SQL statement**, in order, with its duration, the row count, the exact line in your code that triggered it, and the **rows it returned** (first 20)
@@ -101,6 +105,16 @@ cd ~/Documents/md/repositories/bajrang
 ```
 
 Open http://127.0.0.1:7070 and use the frontend as usual. Requests appear live.
+
+Or start everything at once (Tracer, bajrang through Tracer, and the frontend, each in its own tmux session), with the repos side by side in one folder:
+
+```bash
+scripts/start_tracer.sh --lines   # --lines is optional
+```
+
+```bash
+scripts/stop_tracer.sh
+```
 
 ### Options
 
