@@ -1170,3 +1170,6 @@ body.ghost-on .keys-pop-ghost { display: block; }
     repeating-linear-gradient(to right, transparent 0 var(--ig-x), var(--ig-off) var(--ig-x) calc(var(--ig-x) + 1px), transparent calc(var(--ig-x) + 1px) calc(var(--igu, 4) * 1ch));
   background-size: 100% 100%, calc(var(--ig, 0) * var(--igu, 4) * 1ch) 100%;
   background-repeat: no-repeat; }
+
+/* "searched the project" on answers that needed the second, project-searching run */
+.ask-searched { color: var(--accent, #10b981); }

@@ -108,6 +108,9 @@ class Store:
         for col in ("mem_before", "mem_after"):
             if col not in columns:  # added after the first release; old databases get the column now
                 self.db.execute("ALTER TABLE requests ADD COLUMN %s INTEGER" % col)
+        for table in ("asks", "chats"):  # whether the answer came from searching the project (added later)
+            if "searched" not in {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table)}:
+                self.db.execute("ALTER TABLE %s ADD COLUMN searched INTEGER DEFAULT 0" % table)
         self.db.commit()
         self.db.execute("PRAGMA journal_mode=WAL")
 
@@ -251,14 +254,15 @@ class Store:
                                    (req_id, int(node))).fetchall()
         return [(r["line"], r["name"], json.loads(r["value"])) for r in rows]
 
-    def add_ask(self, req_id, node, line, question, answer, model):
+    def add_ask(self, req_id, node, line, question, answer, model, searched=False):
         with self.lock:
-            self.db.execute("INSERT INTO asks VALUES (?,?,?,?,?,?,?)", (req_id, int(node), int(line), question, answer, model, time.time()))
+            self.db.execute("INSERT INTO asks (req_id, node, line, question, answer, model, created, searched) VALUES (?,?,?,?,?,?,?,?)",
+                            (req_id, int(node), int(line), question, answer, model, time.time(), int(bool(searched))))
             self.db.commit()
 
     def asks(self, req_id):
         with self.lock:
-            rows = self.db.execute("SELECT node, line, question, answer, model, created FROM asks WHERE req_id = ? ORDER BY created",
+            rows = self.db.execute("SELECT node, line, question, answer, model, created, searched FROM asks WHERE req_id = ? ORDER BY created",
                                    (req_id,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -278,7 +282,7 @@ class Store:
             if chat is None:
                 row = self.db.execute("SELECT MAX(chat) FROM chats WHERE req_id = ?", (req_id,)).fetchone()
                 chat = row[0] or 1
-            rows = self.db.execute("SELECT role, text, model, created FROM chats WHERE req_id = ? AND chat = ? ORDER BY created, rowid",
+            rows = self.db.execute("SELECT role, text, model, created, searched FROM chats WHERE req_id = ? AND chat = ? ORDER BY created, rowid",
                                    (req_id, int(chat))).fetchall()
         return int(chat), [dict(r) for r in rows]
 
@@ -298,9 +302,10 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO chat_parts VALUES (?,?,?)", (req_id, int(chat), json.dumps(parts)))
             self.db.commit()
 
-    def add_chat_message(self, req_id, chat, role, text, model=None):
+    def add_chat_message(self, req_id, chat, role, text, model=None, searched=False):
         with self.lock:
-            self.db.execute("INSERT INTO chats VALUES (?,?,?,?,?,?)", (req_id, int(chat), role, text, model, time.time()))
+            self.db.execute("INSERT INTO chats (req_id, chat, role, text, model, created, searched) VALUES (?,?,?,?,?,?,?)",
+                            (req_id, int(chat), role, text, model, time.time(), int(bool(searched))))
             self.db.commit()
 
     def var_history(self, req_id, node, name):

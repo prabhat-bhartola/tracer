@@ -671,6 +671,9 @@ def make_handler(app):
                 except AIError as exc:
                     raise NotFound(str(exc))
             m = re.fullmatch(r"/api/requests/([0-9a-f]{32})/chat", path)
+            if m and method == "GET" and qs.get("stage") and qs.get("chat"):  # cheap: what the pending answer is doing
+                key = (m.group(1), int(qs["chat"]))
+                return self._send(200, {"pending": app.chats.pending.get(key), "stage": app.chats.stage.get(key)})
             if m and method == "GET":
                 name, data = app.load(m.group(1))
                 return self._send(200, app.chats.get(m.group(1), int(qs["chat"]) if qs.get("chat") else None, name, data))

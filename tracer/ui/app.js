@@ -4587,12 +4587,12 @@
     $("#ask-where").title = $("#ask-where").textContent;
     if (!st) { $("#ask-body").innerHTML = '<div class="spinner">Loading…</div>'; return; }
     const intro = `<div class="ask-ctx">Ask anything about this request: why it's slow, what a value was, where a check failed, how to change something.
-        <div class="ask-ctx-note">Pick below what Claude gets from the recording; the choice is fixed once the conversation starts (New chat to change it). Claude remembers this conversation for follow-ups, and it's saved with the request. Counts toward your plan's usage: the more you send, the more it uses.</div></div>`;
+        <div class="ask-ctx-note">Pick below what Claude gets from the recording; the choice is fixed once the conversation starts (New chat to change it). Claude remembers this conversation for follow-ups, and it's saved with the request. If the recording isn't enough to answer, Claude looks through the project's code itself (read-only, slower). Counts toward your plan's usage: the more you send, the more it uses.</div></div>`;
     renderParts(st);
     $("#ask-body").innerHTML = intro + (st.messages || []).map((m) => m.role === "user"
         ? `<div class="ask-q">${esc(m.text)}</div>`
-        : `<div class="ask-a from-claude">${mdBlock(m.text)}<div class="ask-meta">Claude Code (${esc(modelName(m.model))}) · ${new Date(m.created * 1000).toLocaleString()}</div></div>`).join("") +
-      (st.pending ? `<div class="ask-q">${esc(st.pending)}</div><div class="spinner" style="padding:2px 0">Claude is reading the whole request…</div>` : "") +
+        : `<div class="ask-a from-claude">${mdBlock(m.text)}<div class="ask-meta">Claude Code (${esc(modelName(m.model))}) · ${new Date(m.created * 1000).toLocaleString()}${searchedTag(m)}</div></div>`).join("") +
+      (st.pending ? `<div class="ask-q">${esc(st.pending)}</div><div class="spinner" style="padding:2px 0">${STAGE_TEXT[st.stage] || "Claude is reading the whole request…"}</div>` : "") +
       (st.error ? `<div class="error-box">${esc(st.error)}</div>` : "");
     $("#ask-send").disabled = !!st.pending;
     $("#ask-new").disabled = !!st.pending || !(st.messages || []).length;
@@ -4665,6 +4665,22 @@
     renderParts(state.chats[ask.reqId]);
   });
 
+  // While an answer is on its way, ask the collector every 2 s what it's doing, so the panel can say when
+  // Claude has gone to look through the project (the second step, after the recording wasn't enough).
+  function watchStage(url, apply) {
+    let live = true;
+    (async () => {
+      while (live) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (!live) break;
+        try { if (apply(await api(url))) renderAsk(); } catch { /* the answer's own request reports errors */ }
+      }
+    })();
+    return () => { live = false; };
+  }
+  const STAGE_TEXT = { project: "Not enough in the recording: Claude is looking through the project…" };
+  const searchedTag = (m) => m.searched ? ' · <span class="ask-searched" title="The recording wasn\'t enough, so Claude looked this up in the project\'s code (read-only)">searched the project</span>' : "";
+
   async function sendChat() {
     const reqId = ask.reqId;
     const message = $("#ask-input").value.trim();
@@ -4676,10 +4692,15 @@
     ask.drafts["req:" + reqId] = "";
     renderAsk();
     let r;
+    const stop = watchStage(`/api/requests/${reqId}/chat?` + qs({ chat: st.chat || 1, stage: 1 }), (x) => {  // no chat yet: the first
+      if (state.chats[reqId] !== st || st.stage === x.stage) return false;
+      st.stage = x.stage; return ask.reqId === reqId && ask.mode === "req";
+    });
     try {
       r = await api(`/api/requests/${reqId}/chat`, { method: "POST", headers: { "Content-Type": "application/json", "X-Tracer": "1" },
         body: JSON.stringify({ chat: st.chat, message, parts: Array.isArray(st.chosen) ? st.chosen : pickedParts() }) });
     } catch (e) { r = { ...st, error: e.message }; }
+    stop();
     if (r.error) {
       r.pending = null;
       // Put the message back so it isn't lost.
@@ -4744,9 +4765,9 @@
     $("#ask-where").title = `${ask.fn} · ${ask.file}:${ask.line}`;
     const qHTML = (q) => q ? `<div class="ask-q">${esc(q)}</div>` : '<div class="ask-q empty">Explain this line in more detail.</div>';
     $("#ask-body").innerHTML = `<div class="ask-ctx"><span class="walk-line">L${ask.line}</span>${ask.text ? md(ask.text) : `<code>${esc(ask.src || "")}</code>`}
-        <div class="ask-ctx-note">Claude also gets this function's source, the real values its variables had, its SQL, the class it's in, the calls that led here (the lines around each call) and the request/response. One answer per question; it counts toward your plan's usage.</div></div>` +
-      mine.map((a) => `${qHTML(a.question)}<div class="ask-a">${mdBlock(a.answer)}<div class="ask-meta">Claude Code (${esc(modelName(a.model))}) · ${new Date(a.created * 1000).toLocaleString()}</div></div>`).join("") +
-      (pending ? `${qHTML(pending.question)}<div class="spinner" style="padding:2px 0">Claude is reading the code and values…</div>` : "") +
+        <div class="ask-ctx-note">Claude also gets this function's source, the real values its variables had, its SQL, the class it's in, where the names on the line are defined, the calls that led here (the lines around each call) and the request/response; if that isn't enough, it looks through the project's code itself (read-only, slower). One answer per question; it counts toward your plan's usage.</div></div>` +
+      mine.map((a) => `${qHTML(a.question)}<div class="ask-a">${mdBlock(a.answer)}<div class="ask-meta">Claude Code (${esc(modelName(a.model))}) · ${new Date(a.created * 1000).toLocaleString()}${searchedTag(a)}</div></div>`).join("") +
+      (pending ? `${qHTML(pending.question)}<div class="spinner" style="padding:2px 0">${STAGE_TEXT[pending.stage] || "Claude is reading the code and values…"}</div>` : "") +
       (st.error && st.errorKey === ask.node + ":" + ask.line ? `<div class="error-box">${esc(st.error)}</div>` : "");
     $("#ask-send").disabled = !!pending;
     const body = $("#ask-body");
@@ -4765,10 +4786,17 @@
     $("#ask-input").value = "";
     renderAsk();
     let r;
+    const stop = watchStage(`/api/requests/${reqId}/ask`, (x) => {
+      const mine = (state.asks[reqId]?.pending || []).find((p) => p.node === node && p.line === line);
+      const now = (x.pending || []).find((p) => p.node === node && p.line === line);
+      if (!mine || !now || mine.stage === now.stage) return false;
+      mine.stage = now.stage; return ask.reqId === reqId && ask.mode === "line" && ask.node === node && ask.line === line;
+    });
     try {
       r = await api(`/api/requests/${reqId}/ask`, { method: "POST", headers: { "Content-Type": "application/json", "X-Tracer": "1" },
         body: JSON.stringify({ node, line, explanation: text, question }) });
     } catch (e) { r = { ...st, pending: (st.pending || []).filter((p) => !(p.node === node && p.line === line)), error: e.message }; }
+    stop();
     if (r.error) r.errorKey = node + ":" + line;
     state.asks[reqId] = r;
     refreshAskViews(reqId);

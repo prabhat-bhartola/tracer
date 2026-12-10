@@ -22,6 +22,7 @@ import threading
 import time
 
 from .markdown import collapse
+from .definition import find_definition, NotFoundHere
 
 MODEL = os.environ.get("TRACER_AI_MODEL", "sonnet")
 CLI_TIMEOUT = int(os.environ.get("TRACER_AI_TIMEOUT", "300"))
@@ -310,7 +311,10 @@ class Summarizer:
             "has_project_root": bool(data.get("project_root")),
         }
 
-    def _call(self, user_text, system=FUNCTION_PROMPT, schema=FUNCTION_SCHEMA, timeout=None):
+    def _call(self, user_text, system=FUNCTION_PROMPT, schema=FUNCTION_SCHEMA, timeout=None, project=None):
+        """One Claude Code run. With `project` (the project's folder), it runs there with read-only file tools
+        (Read, Grep, Glob; secret files denied; anything that would ask for permission is refused), so it can
+        look things up in the code; otherwise it has no tools and only sees the text we send."""
         cli = find_cli()
         if not cli:
             raise AIError("The claude CLI isn't installed. Install Claude Code, then run `claude` once to sign in.")
@@ -320,7 +324,15 @@ class Summarizer:
             "--model", MODEL,
             "--system-prompt", system,
             "--json-schema", json.dumps(schema),
-            "--tools", "",              # no tools: it only sees the text we send
+        ]
+        if project:
+            command += ["--tools", ",".join(PROJECT_TOOLS),
+                        "--allowedTools", *PROJECT_TOOLS,
+                        "--disallowedTools", *["%s(%s)" % (t, pat) for t in PROJECT_TOOLS for pat in PROJECT_DENY],
+                        "--permission-prompts", "none"]   # nothing else gets approved
+        else:
+            command += ["--tools", ""]  # no tools: it only sees the text we send
+        command += [
             "--safe-mode",              # ignore CLAUDE.md, skills, plugins, hooks, MCP servers
             "--strict-mcp-config",
             "--no-session-persistence",
@@ -328,7 +340,7 @@ class Summarizer:
         try:
             with tempfile.TemporaryDirectory(prefix="tracer-ai-") as empty_dir:
                 proc = subprocess.run(command, input=user_text, capture_output=True, text=True,
-                                      timeout=timeout or CLI_TIMEOUT, cwd=empty_dir)
+                                      timeout=timeout or CLI_TIMEOUT, cwd=project or empty_dir)
         except subprocess.TimeoutExpired:
             raise AIError("Claude Code took longer than %d s. Try again, or summarize a smaller request."
                           % (timeout or CLI_TIMEOUT))
@@ -1244,6 +1256,130 @@ class LineComments:
 
 # ---------------------------------------------------------------- ask Claude about one walkthrough line
 
+# ---------------------------------------------------------------- answering with the project at hand
+# Questions (about a line, or the whole request) are answered in up to two steps. First Claude gets the
+# recording (and, for a line, the definitions of the names on it) with no tools, which is quick. If it says
+# the answer needs code that wasn't sent (a definition, other uses, settings...), a second run goes through
+# the project itself with read-only file tools and answers from what it finds.
+PROJECT_TOOLS = ["Read", "Grep", "Glob"]
+PROJECT_DENY = ["**/.env*", "**/*.pem", "**/*.key", "**/*.p12", "**/*secret*", "**/*credential*",
+                "**/id_rsa*", "**/id_ed25519*", "**/.git/**", "**/node_modules/**"]
+PROJECT_TIMEOUT = int(os.environ.get("TRACER_PROJECT_TIMEOUT", "600"))
+
+ROUTE_NOTE = """
+
+If a proper answer needs project code that isn't in what you were given (where a name is defined, what a \
+constant's value is, other places something is used, settings, models or other files), set "needs_project" to \
+true and put in "look_for" what to look up there (names, files, what to check), in a sentence or two; "answer" \
+can then be a one-line note. Otherwise set "needs_project" to false and answer fully. Don't guess at code you \
+weren't shown when looking it up would settle it."""
+
+PROJECT_NOTE = """
+
+You are running in the project's folder with read-only tools (Read, Grep, Glob). The recording above didn't \
+include everything needed, so look up what you need in the code (start with what's listed under "Look up in \
+the project"), then answer. Name the files and lines you found it in, as path:line. Keep looking focused: \
+a few searches and reads, not a tour of the project. Files with secrets (.env and similar) are off limits."""
+
+ROUTE_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}, "needs_project": {"type": "boolean"}, "look_for": {"type": "string"}},
+    "required": ["answer", "needs_project"],
+}
+
+
+def answer_with_routing(call, text, prompt, timeout, root, on_stage=None):
+    """(answer, searched): first from what we send; if Claude says it needs more code, again from the project."""
+    first = call(text, prompt + ROUTE_NOTE, ROUTE_SCHEMA, timeout=timeout)
+    answer = (first.get("answer") or "").strip()
+    root = root and os.path.isdir(root) and os.path.realpath(root)
+    if not first.get("needs_project") or not root:
+        return answer, False
+    if on_stage:
+        on_stage("project")
+    look = (first.get("look_for") or "").strip() or "whatever the question needs that wasn't included"
+    second = call("%s\n\nLook up in the project: %s" % (text, look), prompt + PROJECT_NOTE,
+                  {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+                  timeout=PROJECT_TIMEOUT, project=root)
+    return (second.get("answer") or "").strip() or answer, True
+
+
+ASK_DEFS = 8             # definitions of names on the line to send
+ASK_DEF_LINES = 40       # lines of each
+
+
+def _line_definitions(root, rel, line, cache):
+    """Where the names used on the line's statement are defined (project files only), with their code:
+    [(dotted name, file, line, [(no, text)])]. Uses the same lookup as go to definition."""
+    ctx = _line_context(root, rel, line, cache)
+    if not ctx:
+        return []
+    entry = cache.get(os.path.realpath(os.path.join(root or "", rel or "")))
+    if not entry:
+        return []
+    lines, tree = entry
+    s0, s1 = ctx["stmt"]
+    # an if / for / with / def...: only its header, not the block under it
+    for st in ast.walk(tree):
+        if isinstance(st, ast.stmt) and (st.lineno, st.end_lineno) == (s0, s1) and getattr(st, "body", None):
+            s1 = max(line, st.body[0].lineno - 1)
+            break
+    names = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Name, ast.Attribute)) or not s0 <= getattr(node, "lineno", 0) <= s1:
+            continue
+        parts, n = [], node
+        while isinstance(n, ast.Attribute):
+            parts.append(n.attr)
+            n = n.value
+        if not isinstance(n, ast.Name) or n.id in ("self", "cls"):
+            continue
+        parts.append(n.id)
+        dotted = ".".join(reversed(parts))
+        if dotted not in names:
+            names.append(dotted)
+    out, seen = [], set()
+    for dotted in sorted(names, key=lambda d: (-d.count("."), d)):  # longest first: Platforms.IMD, then Platforms
+        if len(out) >= ASK_DEFS:
+            break
+        try:
+            found = find_definition(root, rel, s0, dotted)
+        except (NotFoundHere, SyntaxError, OSError, ValueError, RecursionError):
+            continue
+        except Exception:  # a lookup must never break asking
+            continue
+        key = (found.get("file"), found.get("line"))
+        if found.get("kind") == "module" or key in seen or key == (rel, line):
+            continue
+        if found.get("file") == rel and ctx["start"] <= found.get("line", 0) <= ctx["end"] and ctx["fn"]:
+            continue  # a local of the same function: its source and values are sent already
+        seen.add(key)
+        code = _definition_code(root, found["file"], found["line"], cache)
+        if code:
+            out.append((dotted, found["file"], found["line"], code))
+    return out
+
+
+def _definition_code(root, rel, line, cache):
+    """The code of whatever starts at `line`: a class (header and body without methods), a function, or the
+    statement there (an assignment, a constant) with a few lines around it."""
+    _function_source(root, rel, 0, cache)
+    entry = cache.get(os.path.realpath(os.path.join(root or "", rel or "")))
+    if not entry:
+        return []
+    lines, tree = entry
+    for node in ast.walk(tree):
+        if getattr(node, "lineno", None) != line:
+            continue
+        if isinstance(node, ast.ClassDef):
+            cls = _class_context(root, rel, node.body[0].lineno if node.body else line, cache)
+            return [(no, t) for no, t in (cls["lines"] if cls else [])][:ASK_DEF_LINES]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return _function_lines(root, rel, line, cache)[:ASK_DEF_LINES]
+    lo, hi = max(1, line - 2), min(len(lines), line + 3)
+    return [(no, lines[no - 1]) for no in range(lo, hi + 1)]
+
+
 ASK_PROMPT = """You help a developer understand one line of a recorded Django API request. You get the \
 request and response, the function the line is in (its source, with which lines ran and how often), the \
 real values its variables had, the SQL it ran, the class the function is in (header, fields and method \
@@ -1420,6 +1556,16 @@ def build_ask_input(data, node, line, explanation, question, values, chain=None)
         if cls["methods"]:
             out.append("Methods: " + ", ".join(cls["methods"]))
         out.append("</class>")
+    defs = _line_definitions(root, node["file"], line, cache)
+    if defs:
+        out.append("")
+        out.append("<definitions>Where the names used on the line are defined (project code, found statically):")
+        for dotted, dfile, dline, code in defs:
+            out.append('<definition name="%s" file="%s" line="%s">' % (dotted, dfile, dline))
+            for no, text in code:
+                out.append("  %5s | %s" % (no or "", text))
+            out.append("</definition>")
+        out.append("</definitions>")
     # The calls that led here, nearest first, with the lines around each call site (project code only).
     chain = [n for n in (chain or []) if n.get("file")]
     if chain:
@@ -1458,9 +1604,10 @@ class Asks:
         self.store = store
         self.call = call
         self.pending = {}  # (req_id, node, line) -> question
+        self.stage = {}    # (req_id, node, line) -> "project" while the second run searches the project
 
     def list(self, req_id):
-        pending = [{"node": k[1], "line": k[2], "question": q} for k, q in self.pending.items() if k[0] == req_id]
+        pending = [{"node": k[1], "line": k[2], "question": q, "stage": self.stage.get(k)} for k, q in self.pending.items() if k[0] == req_id]
         return {"asks": self.store.asks(req_id), "pending": pending, "model": MODEL}
 
     def line_node(self, data, rel, line, seq=None):
@@ -1495,13 +1642,14 @@ class Asks:
         try:
             text = build_ask_input(data, node, line, (explanation or "")[:2000], question,
                                    self.store.node_values(data["id"], node_id), chain)
-            result = self.call(text, ASK_PROMPT, ASK_SCHEMA, timeout=ASK_TIMEOUT)
-            answer = (result.get("answer") or "").strip()
+            answer, searched = answer_with_routing(self.call, text, ASK_PROMPT, ASK_TIMEOUT, data.get("project_root"),
+                                                   lambda st: self.stage.__setitem__(key, st))
             if not answer:
                 raise AIError("Claude Code returned an empty answer.")
-            self.store.add_ask(data["id"], node_id, line, question, answer, MODEL)
+            self.store.add_ask(data["id"], node_id, line, question, answer, MODEL, searched)
         finally:
             self.pending.pop(key, None)
+            self.stage.pop(key, None)
         return self.list(data["id"])
 
 
@@ -1647,11 +1795,12 @@ class Chats:
         self.call = call
         self.summaries = summaries   # (app, data) -> [(title, text)]
         self.pending = {}            # (req_id, chat) -> message
+        self.stage = {}              # (req_id, chat) -> "project" while the second run searches the project
 
     def get(self, req_id, chat=None, app=None, data=None):
         chat, messages = self.store.chat_messages(req_id, chat)
         pending = self.pending.get((req_id, chat))
-        out = {"chat": chat, "messages": messages, "pending": pending, "model": MODEL,
+        out = {"chat": chat, "messages": messages, "pending": pending, "stage": self.stage.get((req_id, chat)), "model": MODEL,
                "chosen": self.store.chat_parts(req_id, chat)}
         if data is not None:
             parts = chat_context_parts(data, self.store.all_values(req_id), self.summaries(app, data))
@@ -1688,14 +1837,15 @@ class Chats:
             convo = "\n\n".join("%s: %s" % ("Developer" if m["role"] == "user" else "You", m["text"]) for m in history[-30:])
             text = "<recording>\n%s\n</recording>\n\n%sDeveloper's latest message: %s" % (
                 context, ("Conversation so far:\n\n%s\n\n" % convo) if convo else "", message)
-            result = self.call(text, CHAT_PROMPT, ASK_SCHEMA, timeout=CHAT_TIMEOUT)
-            answer = (result.get("answer") or "").strip()
+            answer, searched = answer_with_routing(self.call, text, CHAT_PROMPT, CHAT_TIMEOUT, data.get("project_root"),
+                                                   lambda st: self.stage.__setitem__(key, st))
             if not answer:
                 raise AIError("Claude Code returned an empty answer.")
             if self.store.chat_parts(req_id, chat) is None:
                 self.store.set_chat_parts(req_id, chat, locked)
             self.store.add_chat_message(req_id, chat, "user", message)
-            self.store.add_chat_message(req_id, chat, "assistant", answer, MODEL)
+            self.store.add_chat_message(req_id, chat, "assistant", answer, MODEL, searched)
         finally:
             self.pending.pop(key, None)
+            self.stage.pop(key, None)
         return self.get(req_id, chat, app, data)

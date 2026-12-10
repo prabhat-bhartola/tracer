@@ -160,7 +160,7 @@ All under `/api`, handled in `Handler._dispatch`. The POSTs that start Claude (c
 | `/requests/<id>/ai`, `/walkthrough`, `/comments?file=`, `/table-summaries` | AI: function breakdown, walkthrough, code comments, table summaries (GET = cached, POST = write). |
 | `/requests/<id>/blame?file=&line=` | Who last changed one line (`App.blame`): `git -C <file's folder> blame --porcelain -L n,n -- <file>` on the file as it is on disk (args list, no shell, 10 s timeout), then `git show -s --format=%B` for the full message. Returns `{line, sha, author, time, summary, message, uncommitted}` (`uncommitted` when the sha is all zeros) or `{error}` (not a git repo, git missing, a new file). Only files `resolve_file` allows. |
 | `/requests/<id>/line-comments?file=` | Comments on single lines: GET = the file's saved ones; POST `{file, line, seq}` writes one (or reuses it), `{file, line, hide: true}` hides one. |
-| `/requests/<id>/ask`, `/ask/node`, `/chat`, `/chat/part` | Questions about a line (`/ask/node?file&line&seq`: the recorded call a code viewer line belongs to, read-only); whole-request chat and what each context part sends. |
+| `/requests/<id>/ask`, `/ask/node`, `/chat`, `/chat/part` | Questions about a line (`/ask/node?file&line&seq`: the recorded call a code viewer line belongs to, read-only); whole-request chat and what each context part sends (`/chat?chat=N&stage=1`: only the pending message and its stage). |
 | `/requests/<id>/export.json`, `/export.md` | Exports. |
 
 Anything else serves a file from `tracer/ui` (falling back to `index.html`).
@@ -474,6 +474,22 @@ viewer:
   last non-blank line still deeper) and sets `--iga` on those rows' `.code`: one `linear-gradient` with a
   brighter (`--ig-on`) 1px stop per enclosing level, drawn over the faint lines; rows it set are kept in
   `guidesLit` and cleared on the next paint.
+  **Routing to the project** (`answer_with_routing` in `ai.py`, used by `Asks.ask` and `Chats.send`): the first
+  run gets the prompt plus `ROUTE_NOTE` and `ROUTE_SCHEMA` (`answer`, `needs_project`, `look_for`), no tools, in
+  an empty temp folder. If `needs_project` and the trace has a `project_root`, `on_stage("project")` sets
+  `Asks.stage` / `Chats.stage` for that key, and a second `_call(..., project=root)` runs in the project folder
+  with `--tools Read,Grep,Glob`, the same `--allowedTools`, `--disallowedTools` built from `PROJECT_DENY`
+  (`.env*`, keys, `*secret*`, `*credential*`, `.git/**`, `node_modules/**`, for each tool) and
+  `--permission-prompts none`, still `--safe-mode` / `--strict-mcp-config`; prompt + `PROJECT_NOTE`, text +
+  "Look up in the project: <look_for>", `PROJECT_TIMEOUT` (600 s). The answer is stored with `searched = 1`
+  (a column added to `asks` and `chats` by the `Store` start-up migration). The UI's `watchStage` polls
+  `GET /ask` (pending entries carry `stage`) or the cheap `GET /chat?chat=N&stage=1` every 2 s while the POST is
+  in flight, so the spinner switches to `STAGE_TEXT.project`; `searchedTag` adds "searched the project" to the
+  answer's meta line. Line questions also get a `<definitions>` block (`_line_definitions`: Name/Attribute
+  chains on the line's statement, only the header of an if/for/def, longest first, minus `self`/`cls` and the
+  same function's locals, resolved with `definition.find_definition`; `_definition_code` gives a class's header
+  and non-method body, a function's source or a few lines around an assignment; up to `ASK_DEFS` of
+  `ASK_DEF_LINES` lines).
   **Right Shift + ,** (the `Comma` entry in `KEYS`) calls `askAboutCurrentLine`: `blameTarget()` gives the
   current step's line or the ghost's (same rule as blame); if that line's `#src-<n>` row is showing for
   `state.detail`, it goes through `askAboutCodeLine` (which now returns true when it opened the tab), else, or
